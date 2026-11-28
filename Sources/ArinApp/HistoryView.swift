@@ -162,9 +162,16 @@ struct Strata {
         var id: String { ruleID }
     }
 
+    struct ScanTotal: Identifiable {
+        var date: Date
+        var bytes: Int64
+        var id: Date { date }
+    }
+
     static let otherSeries = "Everything else"
 
     var points: [Point] = []
+    var scanTotals: [ScanTotal] = []
     var series: [String] = []
     var cuts: [Cut] = []
     var regrowth: [Regrowth] = []
@@ -189,6 +196,8 @@ struct Strata {
         let hasOther = scans.contains { scan in scan.bytesByRule.contains { !top.contains($0.key) && $0.value > 0 } }
         series = top.compactMap { names[$0] } + (hasOther ? [Self.otherSeries] : [])
         for scan in scans {
+            let total = scan.bytesByRule.values.filter { $0 > 0 }.reduce(0, +)
+            scanTotals.append(ScanTotal(date: scan.date, bytes: total))
             for rule in top {
                 points.append(Point(date: scan.date, series: names[rule] ?? rule, bytes: scan.bytesByRule[rule] ?? 0))
             }
@@ -236,6 +245,7 @@ extension Strata.Cut {
 
 private struct StrataChart: View {
     var strata: Strata
+    @State private var hovered: Date?
 
     private static let palette: [Color] = [
         Color(red: 0.26, green: 0.38, blue: 0.56),
@@ -247,7 +257,29 @@ private struct StrataChart: View {
         Color(red: 0.62, green: 0.64, blue: 0.66),
     ]
 
+    private var dateSpan: TimeInterval {
+        guard let first = strata.scanTotals.first?.date, let last = strata.scanTotals.last?.date else { return 1 }
+        return max(last.timeIntervalSince(first), 1)
+    }
+
+    private var hoveredCuts: [Strata.Cut] {
+        guard let hovered else { return [] }
+        let threshold = dateSpan * 0.03
+        return strata.cuts.filter { abs($0.date.timeIntervalSince(hovered)) <= threshold }
+    }
+
+    private var nearestHoveredCut: Strata.Cut? {
+        guard let hovered else { return nil }
+        return hoveredCuts.min { abs($0.date.timeIntervalSince(hovered)) < abs($1.date.timeIntervalSince(hovered)) }
+    }
+
+    private var nearestScan: Strata.ScanTotal? {
+        guard let hovered else { return nil }
+        return strata.scanTotals.min { abs($0.date.timeIntervalSince(hovered)) < abs($1.date.timeIntervalSince(hovered)) }
+    }
+
     var body: some View {
+        let activeCutIDs = Set(hoveredCuts.map(\.id))
         Chart {
             ForEach(strata.points) { point in
                 AreaMark(
@@ -259,12 +291,49 @@ private struct StrataChart: View {
                 .interpolationMethod(.monotone)
             }
             ForEach(strata.cuts) { cut in
+                let active = activeCutIDs.contains(cut.id)
                 RuleMark(x: .value("Cleaned", cut.date))
-                    .foregroundStyle(.primary.opacity(0.55))
-                    .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
-                    .annotation(position: .top, alignment: .leading, spacing: 2) {
-                        Text(cut.label)
-                            .font(.caption.weight(.semibold))
+                    .foregroundStyle(.primary.opacity(active ? 0.85 : 0.35))
+                    .lineStyle(StrokeStyle(lineWidth: active ? 1.5 : 1, dash: [3, 3]))
+            }
+            if let anchor = nearestHoveredCut {
+                RuleMark(x: .value("Selected", anchor.date))
+                    .foregroundStyle(.clear)
+                    .annotation(position: .top, overflowResolution: .init(x: .fit(to: .plot), y: .fit(to: .plot))) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            ForEach(Array(hoveredCuts.prefix(3))) { cut in
+                                Text(cut.label)
+                                    .font(.caption.weight(.semibold))
+                                    .monospacedDigit()
+                            }
+                            if hoveredCuts.count > 3 {
+                                Text("+\(hoveredCuts.count - 3) more")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Text(anchor.date.formatted(date: .abbreviated, time: hoveredCuts.count == 1 ? .shortened : .omitted))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        .foregroundStyle(.primary)
+                        .padding(6)
+                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 6))
+                    }
+            } else if let nearestScan {
+                RuleMark(x: .value("Selected", nearestScan.date))
+                    .foregroundStyle(.secondary.opacity(0.4))
+                    .annotation(position: .top, overflowResolution: .init(x: .fit(to: .plot), y: .fit(to: .plot))) {
+                        VStack(spacing: 1) {
+                            Text("\(nearestScan.bytes.formattedBytes) found")
+                                .font(.caption.weight(.semibold))
+                                .monospacedDigit()
+                            Text(nearestScan.date.formatted(date: .abbreviated, time: .shortened))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        .foregroundStyle(.primary)
+                        .padding(6)
+                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 6))
                     }
             }
         }
@@ -277,6 +346,7 @@ private struct StrataChart: View {
                 AxisValueLabel(format: .dateTime.month(.abbreviated).day())
             }
         }
+        .chartXSelection(value: $hovered)
         .accessibilityLabel("What Arin found at each scan, stacked by item")
     }
 }
