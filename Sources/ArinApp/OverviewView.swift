@@ -670,7 +670,7 @@ private struct ItemDetail: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
             if candidate.isActionable {
-                Text(candidate.action.summary)
+                Text(commandText)
                     .font(.callout.monospaced())
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
@@ -684,6 +684,13 @@ private struct ItemDetail: View {
             }
             actions
         }
+    }
+
+    private var commandText: String {
+        guard case let .commands(commands) = candidate.action else { return candidate.action.summary }
+        let shown = commands.prefix(8).map(\.display)
+        let more = commands.count - shown.count
+        return (shown + (more > 0 ? ["and \(more) more \(more == 1 ? "command" : "commands")"] : [])).joined(separator: "\n")
     }
 
     private var facts: String {
@@ -742,6 +749,9 @@ private struct ItemDetail: View {
                 Text("\(candidate.agentVerdict?.agent ?? "Your agent") says to keep this, so Arin won't select it.")
                     .foregroundStyle(.secondary)
                 Spacer()
+                Button("Always Keep") { model.setKept(candidate.id, title: candidate.title, paths: candidate.paths, true) }
+                    .buttonStyle(.outline)
+                    .help("Add it to your keep list so Arin never cleans it, even after a rescan")
                 Button(candidate.bytes > 0 ? "Clean Anyway \(candidate.bytes.formattedBytes)…" : "Clean Anyway…") {
                     model.confirmClean([candidate])
                 }
