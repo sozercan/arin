@@ -5,6 +5,7 @@ import SwiftUI
 struct OverviewView: View {
     @Environment(AppModel.self) private var model
     @State private var focus: Candidate.ID?
+    @State private var keptOpen = false
     @State private var width: CGFloat = 1000
 
     var body: some View {
@@ -17,7 +18,7 @@ struct OverviewView: View {
                 columns {
                     VStack(alignment: .leading, spacing: 30) {
                         OverviewHero()
-                        ItemSections(focus: $focus)
+                        ItemSections(focus: $focus, keptOpen: $keptOpen)
                         SpaceLanes(focus: focus) { open($0, proxy) }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -38,10 +39,13 @@ struct OverviewView: View {
     }
 
     private func open(_ id: Candidate.ID, _ proxy: ScrollViewProxy) {
-        guard model.candidates.contains(where: { $0.id == id }) else { return }
-        withAnimation(.snappy(duration: 0.25)) {
+        guard let item = model.candidates.first(where: { $0.id == id }) else { return }
+        withAnimation(.snappy(duration: 0.2)) {
+            if model.bucket(of: item) == .kept { keptOpen = true }
             focus = id
-            proxy.scrollTo(id, anchor: .center)
+        }
+        DispatchQueue.main.async {
+            withAnimation(.snappy(duration: 0.25)) { proxy.scrollTo(id, anchor: .center) }
         }
     }
 }
@@ -142,7 +146,9 @@ private struct AfterCleanCard: View {
 
     var body: some View {
         let disk = model.disk
-        let safe = model.candidates(in: .safe).dedupedBytes
+        let items = model.candidates(in: .safe)
+        let safe = items.filter { !goesToTrash($0) }.dedupedBytes
+        let trashed = items.filter(goesToTrash).dedupedBytes
         let after = min(disk.totalBytes, disk.freeBytes + safe)
         let purgeable = max(0, disk.availableForImportantUsage - disk.freeBytes)
         VStack(alignment: .leading, spacing: 16) {
@@ -179,6 +185,19 @@ private struct AfterCleanCard: View {
                     }
                     .font(.callout)
                 }
+                if trashed > 0 {
+                    HStack(alignment: .firstTextBaseline) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(model.target.isRemote ? "Not cleaned here" : "Moved to the Trash")
+                            Text(model.target.isRemote ? "Trash isn't available on remote hosts" : "Frees space once you empty the Trash")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        SizeText(bytes: trashed, size: 15)
+                    }
+                    .font(.callout)
+                }
                 Text("An estimate. After cleaning, Arin reports the measured change in free space.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -202,6 +221,14 @@ private struct AfterCleanCard: View {
             }
         }
         .card()
+    }
+
+    private func goesToTrash(_ candidate: Candidate) -> Bool {
+        switch candidate.action {
+        case .trash: true
+        case .delete: !model.target.isRemote && model.trashInsteadOfDelete
+        default: false
+        }
     }
 }
 
@@ -403,13 +430,14 @@ extension ItemState {
 private struct ItemSections: View {
     @Environment(AppModel.self) private var model
     @Binding var focus: Candidate.ID?
+    @Binding var keptOpen: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 28) {
-            ItemSection(bucket: .safe, focus: $focus)
-            ItemSection(bucket: .review, focus: $focus)
+            ItemSection(bucket: .safe, focus: $focus, open: .constant(true))
+            ItemSection(bucket: .review, focus: $focus, open: .constant(true))
             if !model.candidates(in: .kept).isEmpty {
-                ItemSection(bucket: .kept, focus: $focus)
+                ItemSection(bucket: .kept, focus: $focus, open: $keptOpen)
             }
         }
     }
@@ -419,14 +447,14 @@ private struct ItemSection: View {
     @Environment(AppModel.self) private var model
     var bucket: AppModel.Bucket
     @Binding var focus: Candidate.ID?
+    @Binding var open: Bool
     @State private var showAll = false
-    @State private var open = false
 
     private let limit = 6
 
     var body: some View {
         let items = model.candidates(in: bucket)
-        let expanded = bucket != .kept || open || items.contains { $0.id == focus }
+        let expanded = bucket != .kept || open
         VStack(alignment: .leading, spacing: 12) {
             header(items, expanded: expanded)
             if expanded {
@@ -464,7 +492,10 @@ private struct ItemSection: View {
         HStack(alignment: .firstTextBaseline, spacing: 10) {
             if bucket == .kept {
                 Button {
-                    withAnimation(.snappy(duration: 0.2)) { open.toggle() }
+                    withAnimation(.snappy(duration: 0.2)) {
+                        open.toggle()
+                        if !open, items.contains(where: { $0.id == focus }) { focus = nil }
+                    }
                 } label: {
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Image(systemName: "chevron.right")
