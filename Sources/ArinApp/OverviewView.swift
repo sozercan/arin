@@ -85,11 +85,12 @@ private struct OverviewHero: View {
         let look = review.filter { $0.blockers.isEmpty && $0.isActionable }
         let blocked = review.filter { !$0.blockers.isEmpty || !$0.isActionable }
         let total = (safe + look).dedupedBytes
+        let everything = (safe + look + blocked).dedupedBytes
         HStack(alignment: .center, spacing: 26) {
             Donut(segments: [
                 Segment(label: "Safe", bytes: safe.dedupedBytes, color: .green),
-                Segment(label: "Needs a look", bytes: look.dedupedBytes, color: .orange),
-                Segment(label: "Blocked", bytes: blocked.dedupedBytes, color: .gray.opacity(0.5)),
+                Segment(label: "Needs a look", bytes: max(0, total - safe.dedupedBytes), color: .orange),
+                Segment(label: "Blocked", bytes: max(0, everything - total), color: .gray.opacity(0.5)),
             ], lineWidth: 16)
             .frame(width: 112, height: 112)
             VStack(alignment: .leading, spacing: 6) {
