@@ -82,43 +82,6 @@ struct StatusPill: View {
     }
 }
 
-struct StatTile: Identifiable {
-    var label: String
-    var value: String
-    var tint: Color?
-
-    var id: String { label }
-}
-
-struct StatRow: View {
-    var tiles: [StatTile]
-
-    var body: some View {
-        HStack(alignment: .top, spacing: 0) {
-            ForEach(Array(tiles.enumerated()), id: \.element.id) { index, tile in
-                if index > 0 {
-                    Divider().padding(.horizontal, 14)
-                }
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(tile.label)
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                    Text(tile.value)
-                        .font(.title2.weight(.semibold))
-                        .monospacedDigit()
-                        .foregroundStyle(tile.tint ?? .primary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.6)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .accessibilityElement(children: .combine)
-            }
-        }
-        .fixedSize(horizontal: false, vertical: true)
-    }
-}
-
 struct Segment: Identifiable {
     var label: String
     var bytes: Int64
@@ -127,49 +90,105 @@ struct Segment: Identifiable {
     var id: String { label }
 }
 
-struct SplitBar: View {
+struct Donut: View {
     var segments: [Segment]
+    var total: Int64?
+    var lineWidth: CGFloat = 14
+    var gap: Double = 0.012
 
     var body: some View {
         let shown = segments.filter { $0.bytes > 0 }
-        let total = max(shown.reduce(0) { $0 + $1.bytes }, 1)
-        VStack(alignment: .leading, spacing: 12) {
-            GeometryReader { geo in
-                let room = geo.size.width - CGFloat(max(shown.count - 1, 0)) * 4
-                HStack(spacing: 4) {
-                    if shown.isEmpty {
-                        Capsule().fill(.quaternary)
-                    }
-                    ForEach(shown) { segment in
-                        Capsule()
-                            .fill(segment.color)
-                            .frame(width: max(4, room * CGFloat(segment.bytes) / CGFloat(total)))
-                    }
-                }
-            }
-            .frame(height: 7)
-            .accessibilityHidden(true)
-            HStack(spacing: 16) {
-                ForEach(segments) { segment in
-                    LegendDot(color: segment.color, text: "\(segment.label) \(segment.bytes > 0 ? segment.bytes.formattedBytes : "–")")
-                }
+        let whole = Double(max(total ?? shown.reduce(0) { $0 + $1.bytes }, 1))
+        let gap = shown.count > 1 ? gap : 0
+        ZStack {
+            Circle().stroke(.quaternary, lineWidth: lineWidth)
+            ForEach(Array(shown.enumerated()), id: \.element.id) { index, segment in
+                let start = shown.prefix(index).reduce(0) { $0 + Double($1.bytes) } / whole
+                let end = start + Double(segment.bytes) / whole
+                Circle()
+                    .trim(from: start + gap / 2, to: max(start + gap / 2, end - gap / 2))
+                    .stroke(segment.color, style: StrokeStyle(lineWidth: lineWidth, lineCap: .butt))
             }
         }
+        .rotationEffect(.degrees(-90))
+        .padding(lineWidth / 2)
+        .accessibilityElement()
+        .accessibilityLabel(segments.map { "\($0.label) \($0.bytes.formattedBytes)" }.joined(separator: ", "))
     }
 }
 
-struct LegendDot: View {
-    var color: Color
-    var text: String
+struct SizeText: View {
+    var bytes: Int64
+    var size: CGFloat = 15
+    var weight: Font.Weight = .semibold
+    var prefix = ""
 
     var body: some View {
-        HStack(spacing: 6) {
-            RoundedRectangle(cornerRadius: 2.5)
-                .fill(color)
-                .frame(width: 9, height: 9)
-            Text(text).lineLimit(1).monospacedDigit()
+        let text = bytes.formattedBytes
+        let split = text.lastIndex(of: " ")
+        let number = split.map { String(text[..<$0]) } ?? text
+        let unit = split.map { String(text[text.index(after: $0)...]) } ?? ""
+        let lead = Text(prefix + number).font(.system(size: size, weight: weight))
+        let tail = Text(unit.isEmpty ? "" : " " + unit)
+            .font(.system(size: max(11, size * 0.6), weight: .medium))
+            .foregroundStyle(.secondary)
+        Text("\(lead)\(tail)")
+            .monospacedDigit()
+            .lineLimit(1)
+            .fixedSize()
+            .accessibilityLabel(prefix + text)
+    }
+}
+
+struct FigurePill: View {
+    var label: String
+    var bytes: Int64
+    var color: Color
+
+    var body: some View {
+        HStack(spacing: 7) {
+            Circle().fill(color).frame(width: 8, height: 8)
+            Text(label).foregroundStyle(.secondary)
+            Text(bytes > 0 ? bytes.formattedBytes : "–")
+                .fontWeight(.semibold)
+                .monospacedDigit()
         }
         .font(.callout)
+        .lineLimit(1)
+        .padding(.horizontal, 11)
+        .padding(.vertical, 5)
+        .background(.quinary, in: Capsule())
+        .accessibilityElement(children: .combine)
+    }
+}
+
+struct IconTile: View {
+    var symbol: String
+    var color: Color
+    var size: CGFloat = 32
+
+    var body: some View {
+        RoundedRectangle(cornerRadius: size * 0.26, style: .continuous)
+            .fill(color.gradient)
+            .overlay {
+                Image(systemName: symbol)
+                    .font(.system(size: size * 0.46, weight: .semibold))
+                    .foregroundStyle(.white)
+            }
+            .frame(width: size, height: size)
+            .accessibilityHidden(true)
+    }
+}
+
+struct LegendLabel: View {
+    var text: String
+    var color: Color
+
+    var body: some View {
+        HStack(spacing: 7) {
+            Circle().fill(color).frame(width: 8, height: 8)
+            Text(text).lineLimit(1)
+        }
         .foregroundStyle(.secondary)
     }
 }

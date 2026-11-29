@@ -4,40 +4,45 @@ import SwiftUI
 
 struct OverviewView: View {
     @Environment(AppModel.self) private var model
-    @State private var bucket: AppModel.Bucket = .review
     @State private var focus: Candidate.ID?
     @State private var width: CGFloat = 1000
 
     var body: some View {
-        let columns = width > 940
-            ? AnyLayout(HStackLayout(alignment: .top, spacing: 18))
-            : AnyLayout(VStackLayout(spacing: 18))
-        ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                OverviewHeader()
-                SpaceLanes(focus: focus, open: open)
+        let wide = width > 860
+        let columns = wide
+            ? AnyLayout(HStackLayout(alignment: .top, spacing: 28))
+            : AnyLayout(VStackLayout(alignment: .leading, spacing: 26))
+        ScrollViewReader { proxy in
+            ScrollView {
                 columns {
-                    ItemsCard(bucket: $bucket, focus: $focus)
-                        .frame(maxWidth: .infinity)
-                    VStack(spacing: 18) {
-                        DiskCard()
+                    VStack(alignment: .leading, spacing: 30) {
+                        OverviewHero()
+                        ItemSections(focus: $focus)
+                        SpaceLanes(focus: focus) { open($0, proxy) }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    VStack(alignment: .leading, spacing: 18) {
+                        AfterCleanCard()
                         DiskGrid()
                     }
-                    .frame(maxWidth: .infinity)
+                    .frame(width: wide ? 330 : nil)
+                    .frame(maxWidth: wide ? nil : .infinity, alignment: .leading)
                 }
+                .padding(28)
+                .frame(maxWidth: 1320, alignment: .leading)
+                .frame(maxWidth: .infinity)
+                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
             }
-            .padding(28)
-            .frame(maxWidth: 1280, alignment: .leading)
-            .frame(maxWidth: .infinity)
-            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
         }
         .navigationTitle(model.target.displayName)
     }
 
-    private func open(_ id: Candidate.ID) {
-        guard let item = model.candidates.first(where: { $0.id == id }) else { return }
-        bucket = model.bucket(of: item)
-        focus = id
+    private func open(_ id: Candidate.ID, _ proxy: ScrollViewProxy) {
+        guard model.candidates.contains(where: { $0.id == id }) else { return }
+        withAnimation(.snappy(duration: 0.25)) {
+            focus = id
+            proxy.scrollTo(id, anchor: .center)
+        }
     }
 }
 
@@ -67,45 +72,136 @@ enum Volume {
     }
 }
 
-private struct OverviewHeader: View {
+private struct OverviewHero: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
-        let safe = model.candidates(in: .safe).dedupedBytes
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 12) {
-                Text(model.target.displayName)
-                    .font(.system(size: 30, weight: .semibold))
-                    .lineLimit(1)
+        let safe = model.candidates(in: .safe)
+        let review = model.candidates(in: .review)
+        let look = review.filter { $0.blockers.isEmpty && $0.isActionable }
+        let blocked = review.filter { !$0.blockers.isEmpty || !$0.isActionable }
+        let total = (safe + look).dedupedBytes
+        HStack(alignment: .center, spacing: 26) {
+            Donut(segments: [
+                Segment(label: "Safe", bytes: safe.dedupedBytes, color: .green),
+                Segment(label: "Needs a look", bytes: look.dedupedBytes, color: .orange),
+                Segment(label: "Blocked", bytes: blocked.dedupedBytes, color: .gray.opacity(0.5)),
+            ], lineWidth: 16)
+            .frame(width: 112, height: 112)
+            VStack(alignment: .leading, spacing: 6) {
+                Text(total > 0 ? "You could free" : "Nothing to free at the \(model.level.label) level")
+                    .font(.title3)
+                    .foregroundStyle(.secondary)
+                if total > 0 {
+                    SizeText(bytes: total, size: 54, weight: .bold)
+                }
+                HStack(spacing: 8) {
+                    FigurePill(label: "Safe to clean", bytes: safe.dedupedBytes, color: .green)
+                    FigurePill(label: "Needs a look", bytes: look.dedupedBytes, color: .orange)
+                    if blocked.dedupedBytes > 0 {
+                        FigurePill(label: "Blocked", bytes: blocked.dedupedBytes, color: .gray)
+                    }
+                }
+                .padding(.top, 4)
                 if model.phase.isBusy {
-                    StatusPill(text: model.phase.label, tint: .secondary, busy: true)
-                } else if safe > 0 {
-                    StatusPill(text: "\(safe.formattedBytes) safe to clean", symbol: "checkmark", tint: .green)
-                } else {
-                    StatusPill(text: "Nothing safe to clean at \(model.level.label)", symbol: "checkmark", tint: .secondary)
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.mini)
+                        Text(model.phase.label).lineLimit(1).truncationMode(.middle)
+                    }
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .padding(.top, 2)
                 }
             }
-            HStack(spacing: 22) {
-                Label(diskLine, systemImage: Volume.symbol(for: model.target))
-                if let report = model.report {
-                    Label("Scanned \(report.finishedAt.formatted(.relative(presentation: .named)))", systemImage: "clock")
-                }
-                Label("\(model.candidates.count) items", systemImage: "list.bullet")
-                Label("\(model.candidates.dedupedBytes.formattedBytes) found", systemImage: "arrow.down.to.line")
-                if let review = model.lastReview {
-                    Label("Checked by \(review.agent)", systemImage: "sparkles")
-                }
-            }
-            .font(.callout)
-            .foregroundStyle(.secondary)
-            .lineLimit(1)
+            Spacer(minLength: 0)
+        }
+        .overlay(alignment: .topTrailing) {
+            facts
         }
     }
 
-    private var diskLine: String {
-        let name = Volume.name(for: model.target)
-        guard model.disk.totalBytes > 0 else { return name }
-        return "\(name) · \(model.disk.freeBytes.formattedBytes) free of \(model.disk.totalBytes.formattedBytes)"
+    private var facts: some View {
+        VStack(alignment: .trailing, spacing: 6) {
+            if let report = model.report {
+                Label("Scanned \(report.finishedAt.formatted(.relative(presentation: .named)))", systemImage: "clock")
+            }
+            Text("\(model.candidates.count) items · \(model.candidates.dedupedBytes.formattedBytes) found")
+            if let review = model.lastReview {
+                Label("Checked by \(review.agent)", systemImage: "sparkles")
+            }
+        }
+        .font(.callout)
+        .foregroundStyle(.secondary)
+        .lineLimit(1)
+        .monospacedDigit()
+    }
+}
+
+private struct AfterCleanCard: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        let disk = model.disk
+        let safe = model.candidates(in: .safe).dedupedBytes
+        let after = min(disk.totalBytes, disk.freeBytes + safe)
+        let purgeable = max(0, disk.availableForImportantUsage - disk.freeBytes)
+        VStack(alignment: .leading, spacing: 16) {
+            Text("After cleaning the safe items").font(.headline)
+            if disk.totalBytes > 0 {
+                HStack(spacing: 18) {
+                    Donut(segments: [
+                        Segment(label: "Free now", bytes: disk.freeBytes, color: .secondary.opacity(0.45)),
+                        Segment(label: "Safe", bytes: safe, color: .green),
+                    ], total: disk.totalBytes, lineWidth: 10, gap: 0)
+                    .overlay {
+                        VStack(spacing: 0) {
+                            Text("\(Int((Double(after) / Double(disk.totalBytes) * 100).rounded()))%")
+                                .font(.title3.weight(.semibold))
+                                .monospacedDigit()
+                            Text("free").font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    .frame(width: 92, height: 92)
+                    Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 8) {
+                        GridRow {
+                            LegendLabel(text: "Free now", color: .secondary.opacity(0.45))
+                            SizeText(bytes: disk.freeBytes, size: 15).gridColumnAlignment(.trailing)
+                        }
+                        GridRow {
+                            LegendLabel(text: "Safe items", color: .green)
+                            SizeText(bytes: safe, size: 15, prefix: safe > 0 ? "+" : "")
+                        }
+                        Divider().gridCellColumns(2)
+                        GridRow {
+                            Text("Free after").fontWeight(.medium)
+                            SizeText(bytes: after, size: 20, weight: .bold)
+                        }
+                    }
+                    .font(.callout)
+                }
+                Text("An estimate. After cleaning, Arin reports the measured change in free space.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text(model.target.isRemote ? "Waiting for the disk size from \(model.target.displayName)." : "The disk size isn't available.")
+                    .foregroundStyle(.secondary)
+            }
+            if purgeable > 0 {
+                Divider()
+                HStack(alignment: .firstTextBaseline) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Purgeable")
+                        Text("macOS frees this by itself when it needs room")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    SizeText(bytes: purgeable, size: 15)
+                }
+            }
+        }
+        .card()
     }
 }
 
@@ -304,60 +400,129 @@ extension ItemState {
     }
 }
 
-private struct ItemsCard: View {
+private struct ItemSections: View {
     @Environment(AppModel.self) private var model
-    @Binding var bucket: AppModel.Bucket
+    @Binding var focus: Candidate.ID?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 28) {
+            ItemSection(bucket: .safe, focus: $focus)
+            ItemSection(bucket: .review, focus: $focus)
+            if !model.candidates(in: .kept).isEmpty {
+                ItemSection(bucket: .kept, focus: $focus)
+            }
+        }
+    }
+}
+
+private struct ItemSection: View {
+    @Environment(AppModel.self) private var model
+    var bucket: AppModel.Bucket
     @Binding var focus: Candidate.ID?
     @State private var showAll = false
+    @State private var open = false
 
-    private let limit = 8
+    private let limit = 6
 
     var body: some View {
         let items = model.candidates(in: bucket)
-        VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Text(bucket.title).font(.headline)
-                Spacer()
-                Picker("Show", selection: $bucket) {
-                    ForEach(AppModel.Bucket.allCases, id: \.self) { Text($0.title).tag($0) }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .fixedSize()
-            }
-            Text(lead(items))
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.top, 12)
-                .padding(.bottom, 10)
-            ForEach(shown(items)) { item in
-                Divider()
-                ItemRow(candidate: item, expanded: focus == item.id) {
-                    withAnimation(.snappy(duration: 0.2)) { focus = focus == item.id ? nil : item.id }
-                }
-            }
-            if items.count > limit {
-                Divider()
-                Button(showAll ? "Show fewer" : "Show all \(items.count)") { showAll.toggle() }
-                    .buttonStyle(.link)
-                    .padding(.top, 12)
-            }
-            if bucket == .safe, !items.isEmpty {
-                HStack {
-                    Spacer()
-                    Button {
-                        model.confirmClean(items)
-                    } label: {
-                        Label("Clean All \(items.dedupedBytes.formattedBytes)…", systemImage: "checkmark")
+        let expanded = bucket != .kept || open || items.contains { $0.id == focus }
+        VStack(alignment: .leading, spacing: 12) {
+            header(items, expanded: expanded)
+            if expanded {
+                VStack(spacing: 0) {
+                    if items.isEmpty {
+                        Text(emptyText)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(18)
                     }
-                    .buttonStyle(.solid)
-                    .disabled(model.phase.isBusy)
+                    ForEach(Array(shown(items).enumerated()), id: \.element.id) { index, item in
+                        if index > 0 { Divider().padding(.leading, 62) }
+                        ItemRow(candidate: item, expanded: focus == item.id) {
+                            withAnimation(.snappy(duration: 0.2)) { focus = focus == item.id ? nil : item.id }
+                        }
+                        .id(item.id)
+                    }
+                    if items.count > limit {
+                        Divider()
+                        Button(showAll ? "Show fewer" : "Show all \(items.count)") { showAll.toggle() }
+                            .buttonStyle(.link)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 12)
+                    }
                 }
-                .padding(.top, 14)
+                .card(padding: 0)
             }
         }
-        .card()
-        .onChange(of: bucket) { showAll = false }
+    }
+
+    @ViewBuilder
+    private func header(_ items: [Candidate], expanded: Bool) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            if bucket == .kept {
+                Button {
+                    withAnimation(.snappy(duration: 0.2)) { open.toggle() }
+                } label: {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Image(systemName: "chevron.right")
+                            .imageScale(.small)
+                            .foregroundStyle(.secondary)
+                            .rotationEffect(.degrees(expanded ? 90 : 0))
+                        Text(title).font(.title3.weight(.semibold))
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityHint(expanded ? "Hides kept items" : "Shows kept items")
+            } else {
+                Text(title).font(.title3.weight(.semibold))
+            }
+            Text(caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            Spacer(minLength: 8)
+            if !items.isEmpty {
+                SizeText(bytes: items.dedupedBytes, size: 17)
+            }
+            if bucket == .safe, !items.isEmpty {
+                Button {
+                    model.confirmClean(items)
+                } label: {
+                    Text("Clean All…")
+                }
+                .buttonStyle(.solid)
+                .disabled(model.phase.isBusy)
+                .help("Review and confirm cleaning every safe item")
+            }
+        }
+        .padding(.horizontal, 4)
+    }
+
+    private var title: String {
+        switch bucket {
+        case .safe: "Safe to clean"
+        case .review: "Needs a look"
+        case .kept: "Kept"
+        }
+    }
+
+    private var caption: String {
+        switch bucket {
+        case .safe: "Comes back on its own"
+        case .review: "You decide what goes"
+        case .kept: "Never cleaned on its own"
+        }
+    }
+
+    private var emptyText: String {
+        switch bucket {
+        case .safe: "Nothing is safe to clean at the \(model.level.label) level. Try a deeper level, or open the items that need a look."
+        case .review: "Nothing needs a look. Everything found is either safe to clean or kept."
+        case .kept: "Nothing kept."
+        }
     }
 
     private func shown(_ items: [Candidate]) -> [Candidate] {
@@ -367,21 +532,6 @@ private struct ItemsCard: View {
             result.append(focused)
         }
         return result
-    }
-
-    private func lead(_ items: [Candidate]) -> String {
-        let summary = "\(items.count) \(items.count == 1 ? "item" : "items"), \(items.dedupedBytes.formattedBytes)."
-        switch bucket {
-        case .review:
-            if items.isEmpty { return "Nothing needs a look. Everything found is either safe to clean or kept." }
-            return "\(summary) The rules can't settle these alone. Open one to see why."
-        case .safe:
-            if items.isEmpty { return "Nothing is safe to clean at the \(model.level.label) level. Try a deeper level, or open the items that need a look." }
-            return "\(summary) Safe at the \(model.level.label) level. Arin re-checks open files and running apps before each one."
-        case .kept:
-            if items.isEmpty { return "Nothing kept. Items you always keep, and items your agent says to keep, show up here." }
-            return "\(summary) Arin never selects these on its own. Items on your keep list are never cleaned."
-        }
     }
 }
 
@@ -394,19 +544,30 @@ private struct ItemRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Button(action: toggle) {
-                HStack(spacing: 10) {
-                    Image(systemName: candidate.category.symbol)
-                        .foregroundStyle(candidate.category.color)
-                        .frame(width: 18)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(candidate.title).lineLimit(1)
-                        subtitle
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                HStack(spacing: 14) {
+                    IconTile(symbol: candidate.category.symbol, color: candidate.category.color)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(candidate.title)
+                            .fontWeight(.medium)
                             .lineLimit(1)
+                            .truncationMode(.middle)
+                        if !expanded {
+                            subtitle
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
                     }
                     Spacer(minLength: 8)
-                    meta
+                    tag
+                    Group {
+                        if candidate.bytes > 0 {
+                            SizeText(bytes: candidate.bytes, size: 16)
+                        } else {
+                            Text("Size unknown").font(.callout).foregroundStyle(.secondary)
+                        }
+                    }
+                    .frame(minWidth: 78, alignment: .trailing)
                     Image(systemName: "chevron.right")
                         .imageScale(.small)
                         .foregroundStyle(.tertiary)
@@ -418,10 +579,11 @@ private struct ItemRow: View {
             .accessibilityHint(expanded ? "Hides details" : "Shows details and actions")
             if expanded {
                 ItemDetail(candidate: candidate)
-                    .padding(.leading, 28)
+                    .padding(.leading, 44)
             }
         }
-        .padding(.vertical, 11)
+        .padding(.horizontal, 18)
+        .padding(.vertical, 12)
     }
 
     @ViewBuilder
@@ -435,14 +597,17 @@ private struct ItemRow: View {
         }
     }
 
-    private var meta: some View {
-        let size = candidate.bytes > 0 ? candidate.bytes.formattedBytes : "Size unknown"
-        let state = ItemState(candidate, bucket: model.bucket(of: candidate))
-        return Text(state == .blocked ? "\(size) · \(candidate.isActionable ? "blocked" : "report only")" : size)
-            .font(.callout)
-            .monospacedDigit()
-            .foregroundStyle(state == .blocked && candidate.isActionable ? Color.red : Color.secondary)
-            .lineLimit(1)
+    @ViewBuilder
+    private var tag: some View {
+        if ItemState(candidate, bucket: model.bucket(of: candidate)) == .blocked {
+            let blocked = candidate.isActionable
+            Text(blocked ? "Blocked" : "Report only")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(blocked ? Color.red : Color.secondary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background((blocked ? Color.red : Color.secondary).opacity(0.12), in: Capsule())
+        }
     }
 }
 
@@ -572,42 +737,6 @@ private struct ItemDetail: View {
     }
 }
 
-private struct DiskCard: View {
-    @Environment(AppModel.self) private var model
-
-    var body: some View {
-        let review = model.candidates(in: .review)
-        let blocked = review.filter { !$0.blockers.isEmpty || !$0.isActionable }
-        let look = review.filter { $0.blockers.isEmpty && $0.isActionable }
-        let safe = model.candidates(in: .safe).dedupedBytes
-        let known = model.disk.totalBytes > 0
-        VStack(alignment: .leading, spacing: 16) {
-            HStack {
-                Label(Volume.name(for: model.target), systemImage: Volume.symbol(for: model.target))
-                    .font(.headline)
-                Spacer()
-                Text("\(model.level.label) scan").foregroundStyle(.secondary)
-            }
-            StatRow(tiles: [
-                StatTile(label: "Free", value: known ? model.disk.freeBytes.formattedBytes : "–", tint: known && !model.target.isRemote && model.isLowOnSpace ? .red : nil),
-                StatTile(label: "Safe", value: Self.size(safe)),
-                StatTile(label: "Needs a look", value: Self.size(look.dedupedBytes)),
-                StatTile(label: "Blocked", value: Self.size(blocked.dedupedBytes)),
-            ])
-            SplitBar(segments: [
-                Segment(label: "Safe", bytes: safe, color: .green),
-                Segment(label: "Look", bytes: look.dedupedBytes, color: .blue),
-                Segment(label: "Blocked", bytes: blocked.dedupedBytes, color: .gray),
-            ])
-        }
-        .card()
-    }
-
-    private static func size(_ bytes: Int64) -> String {
-        bytes > 0 ? bytes.formattedBytes : "–"
-    }
-}
-
 private struct DiskGrid: View {
     @Environment(AppModel.self) private var model
 
@@ -643,22 +772,14 @@ private struct DiskGrid: View {
             }
             if disk.totalBytes > 0 {
                 let parts = parts(disk)
-                HStack(alignment: .top, spacing: 22) {
-                    grid(parts, disk: disk)
-                    VStack(alignment: .leading, spacing: 8) {
-                        ForEach(parts) { part in
-                            HStack(spacing: 8) {
-                                RoundedRectangle(cornerRadius: 3)
-                                    .fill(part.color)
-                                    .frame(width: 10, height: 10)
-                                Text(part.label).lineLimit(1)
-                                Spacer(minLength: 8)
-                                Text(part.bytes.formattedBytes)
-                                    .foregroundStyle(.secondary)
-                                    .monospacedDigit()
-                            }
-                            .font(.callout)
-                        }
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .top, spacing: 22) {
+                        grid(parts, disk: disk)
+                        legend(parts).frame(minWidth: 200)
+                    }
+                    VStack(alignment: .leading, spacing: 16) {
+                        grid(parts, disk: disk)
+                        legend(parts)
                     }
                 }
             } else {
@@ -678,6 +799,24 @@ private struct DiskGrid: View {
             }
         }
         .card()
+    }
+
+    private func legend(_ parts: [Part]) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(parts) { part in
+                HStack(spacing: 8) {
+                    RoundedRectangle(cornerRadius: 3)
+                        .fill(part.color)
+                        .frame(width: 10, height: 10)
+                    Text(part.label).lineLimit(1)
+                    Spacer(minLength: 8)
+                    Text(part.bytes.formattedBytes)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                }
+                .font(.callout)
+            }
+        }
     }
 
     private func parts(_ disk: DiskStatus) -> [Part] {
