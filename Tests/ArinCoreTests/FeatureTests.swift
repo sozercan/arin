@@ -463,3 +463,26 @@ private struct FixedRule: Rule {
         #expect(refused.first?.reason == "its folders changed since the plan was made; make a new plan")
     }
 }
+
+@Suite struct UnclassifiedRuleTests {
+    @Test func foldersBesideAClaimedFolderAreStillListed() async throws {
+        let box = try Sandbox()
+        defer { box.cleanup() }
+        let claimed = try box.mkdir("Library/Application Support/Claude/Cache")
+        _ = try box.write("Library/Application Support/Claude/Cache/blob")
+        let bundles = try box.write("Library/Application Support/Claude/vm_bundles/disk.img")
+        _ = try box.write("Library/Application Support/Claude/.hidden/x")
+        let other = try box.write("Library/Application Support/Other/data")
+        let wholly = try box.mkdir("Library/Application Support/Claimed")
+        _ = try box.write("Library/Application Support/Claimed/x")
+
+        var rule = UnclassifiedRule()
+        rule.roots = [.init(relative: "Library/Application Support", minimum: 1, trash: true)]
+        let ctx = ScanContext(options: ScanOptions(home: box.root, tmpDir: "\(box.root)/tmp", projectRoots: [],
+                                                   checkPullRequests: false, keepListURL: nil),
+                              state: .empty, now: Date())
+        let found = await rule.discover(ctx, excluding: [claimed, wholly]).filter { $0.ruleID == rule.id }
+        #expect(Set(found.flatMap(\.paths)) == [(bundles as NSString).deletingLastPathComponent, (other as NSString).deletingLastPathComponent])
+        #expect(found.contains { $0.title == "Claude/vm_bundles (Library/Application Support)" })
+    }
+}

@@ -10,7 +10,7 @@ public struct UnclassifiedRule: Rule {
         var trash: Bool
     }
 
-    let roots: [Root] = [
+    var roots: [Root] = [
         Root(relative: "Library/Caches", minimum: 300 * 1024 * 1024, trash: false),
         Root(relative: ".cache", minimum: 300 * 1024 * 1024, trash: false),
         Root(relative: "Library/Application Support", minimum: 1024 * 1024 * 1024, trash: true),
@@ -30,14 +30,14 @@ public struct UnclassifiedRule: Rule {
             let base = ctx.path(root.relative)
             let children = FileInfo.children(base).filter { child in
                 let name = (child as NSString).lastPathComponent
-                if name.hasPrefix("com.apple.") || name.hasPrefix(".") && root.relative != ".cache" { return false }
-                if (try? guardrails.check(child)) == nil { return false }
-                return !claimed.contains { $0 == child || $0.hasPrefix(child + "/") || child.hasPrefix($0 + "/") }
+                return !(name.hasPrefix("com.apple.") || name.hasPrefix(".") && root.relative != ".cache")
             }
+            .flatMap { unclaimed($0, claimed: claimed, depth: 0) }
+            .filter { (try? guardrails.check($0)) != nil }
             let sizes = await Size.allocated(children)
             for child in children {
                 guard let bytes = sizes[child], bytes >= root.minimum else { continue }
-                let name = (child as NSString).lastPathComponent
+                let name = String(child.dropFirst(base.count + 1))
                 result.append(Candidate(
                     ruleID: id,
                     key: child,
@@ -58,6 +58,15 @@ public struct UnclassifiedRule: Rule {
         }
         result += await HomeOverview.discover(ctx, claimed: claimed + result.flatMap(\.paths))
         return result
+    }
+
+    func unclaimed(_ path: String, claimed: [String], depth: Int) -> [String] {
+        if claimed.contains(where: { $0 == path || path.hasPrefix($0 + "/") }) { return [] }
+        guard claimed.contains(where: { $0.hasPrefix(path + "/") }) else { return [path] }
+        guard depth < 3 else { return [] }
+        return FileInfo.children(path)
+            .filter { !($0 as NSString).lastPathComponent.hasPrefix(".") }
+            .flatMap { unclaimed($0, claimed: claimed, depth: depth + 1) }
     }
 }
 
