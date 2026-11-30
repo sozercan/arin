@@ -14,7 +14,7 @@ struct ArinApp: App {
                 .frame(minWidth: 860, minHeight: 540)
         }
         .defaultSize(width: 1180, height: 720)
-        .defaultLaunchBehavior(.presented)
+        .defaultLaunchBehavior(AppModel.savedShowInDock ? .presented : .suppressed)
         .commands { ArinCommands(model: model) }
 
         MenuBarExtra {
@@ -82,11 +82,17 @@ private struct ArinCommands: Commands {
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_: Notification) {
-        NSApp.setActivationPolicy(.regular)
-        NSApp.activate()
+        NSApp.showInDock(AppModel.savedShowInDock)
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_: NSApplication) -> Bool { false }
+}
+
+extension NSApplication {
+    func showInDock(_ visible: Bool) {
+        setActivationPolicy(visible ? .regular : .accessory)
+        activate()
+    }
 }
 
 extension Int64 {

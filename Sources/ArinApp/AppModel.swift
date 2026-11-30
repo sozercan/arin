@@ -1,3 +1,4 @@
+import AppKit
 import ArinCore
 import Foundation
 import Observation
@@ -98,6 +99,13 @@ final class AppModel {
         didSet { defaults.set(showingInspector, forKey: "showingInspector") }
     }
 
+    var showInDock: Bool {
+        didSet {
+            defaults.set(showInDock, forKey: Self.showInDockKey)
+            NSApp.showInDock(showInDock)
+        }
+    }
+
     var trashInsteadOfDelete: Bool {
         didSet { defaults.set(trashInsteadOfDelete, forKey: "trashInsteadOfDelete") }
     }
@@ -145,6 +153,7 @@ final class AppModel {
         let column = defaults.string(forKey: "sortOrder").flatMap(SortColumn.init(rawValue:)) ?? .size
         sortColumn = column
         showingInspector = defaults.bool(forKey: "showingInspector")
+        showInDock = Self.savedShowInDock
         sortAscending = defaults.object(forKey: "sortAscending") as? Bool ?? [.name, .safety].contains(column)
         trashInsteadOfDelete = defaults.bool(forKey: "trashInsteadOfDelete")
         checkPullRequests = defaults.object(forKey: "checkPullRequests") as? Bool ?? true
@@ -174,6 +183,9 @@ final class AppModel {
         }
     }
 
+
+    static let showInDockKey = "showInDock"
+    static var savedShowInDock: Bool { UserDefaults.standard.object(forKey: showInDockKey) as? Bool ?? true }
 
     var lowSpaceThreshold: Int64 { Int64(lowSpaceThresholdGB) * 1_000_000_000 }
     var isLowOnSpace: Bool { disk.freeBytes < lowSpaceThreshold }

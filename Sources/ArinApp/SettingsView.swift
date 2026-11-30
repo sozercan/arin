@@ -12,6 +12,10 @@ struct SettingsView: View {
         @Bindable var model = model
         Form {
             Section("General") {
+                Toggle(isOn: $model.showInDock) {
+                    Text("Show in Dock")
+                    Text("When off, Arin lives only in the menu bar and opens its window from there.")
+                }
                 Toggle(isOn: Binding(get: { model.launchAtLogin }, set: { model.setLaunchAtLogin($0) })) {
                     Text("Open at login")
                     Text("Keeps the menu bar gauge, low-space alerts, and Auto mode running after a restart.")

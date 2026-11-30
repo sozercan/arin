@@ -4,6 +4,7 @@ import SwiftUI
 struct MenuBarView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.openSettings) private var openSettings
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -38,12 +39,16 @@ struct MenuBarView: View {
                 } else {
                     Button("Scan") {
                         openWindow(id: "main")
+                        NSApp.activate()
                         model.startScan()
                     }
                     .disabled(model.phase.isBusy)
                 }
                 Spacer()
-                SettingsLink { Image(systemName: "gearshape") }
+                Button {
+                    openSettings()
+                    NSApp.activate()
+                } label: { Image(systemName: "gearshape") }
                     .help("Settings")
                 Button { NSApp.terminate(nil) } label: { Image(systemName: "power") }
                     .help("Quit Arin")
