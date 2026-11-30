@@ -54,3 +54,23 @@ struct MenuBarView: View {
         .onAppear { model.refreshDisk() }
     }
 }
+
+enum TankIcon {
+    static func image(usedFraction: Double) -> NSImage {
+        let fill = min(max(usedFraction, 0), 1)
+        let image = NSImage(size: NSSize(width: 11, height: 16), flipped: false) { _ in
+            let body = NSRect(x: 1, y: 0.75, width: 9, height: 14.5)
+            let outline = NSBezierPath(roundedRect: body, xRadius: 2.6, yRadius: 2.6)
+            outline.lineWidth = 1.3
+            NSColor.black.set()
+            outline.stroke()
+            let inner = body.insetBy(dx: 1.9, dy: 1.9)
+            let level = NSRect(x: inner.minX, y: inner.minY, width: inner.width, height: inner.height * fill)
+            NSBezierPath(roundedRect: level, xRadius: 1, yRadius: 1).fill()
+            return true
+        }
+        image.isTemplate = true
+        image.accessibilityDescription = "\(Int((fill * 100).rounded()))% used"
+        return image
+    }
+}
