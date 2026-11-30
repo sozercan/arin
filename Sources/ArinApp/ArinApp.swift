@@ -7,6 +7,12 @@ struct ArinApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @State private var model = AppModel()
 
+    init() {
+        if !AppModel.savedShowInDock {
+            UserDefaults.standard.register(defaults: ["ApplePersistenceIgnoreState": true])
+        }
+    }
+
     var body: some Scene {
         Window("Arin", id: "main") {
             ContentView()
