@@ -21,7 +21,11 @@ struct ArinApp: App {
             MenuBarView()
                 .environment(model)
         } label: {
-            Label(model.disk.freeBytes.compactBytes, systemImage: model.isLowOnSpace ? "internaldrive.fill" : "internaldrive")
+            Label {
+                Text(model.disk.freeBytes.compactBytes)
+            } icon: {
+                Image(nsImage: .diskUsage(model.disk.usedFraction))
+            }
         }
         .menuBarExtraStyle(.window)
 
@@ -87,6 +91,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_: NSApplication) -> Bool { false }
+}
+
+extension NSImage {
+    static func diskUsage(_ fraction: Double) -> NSImage {
+        let image = NSImage(size: NSSize(width: 16, height: 16), flipped: false) { rect in
+            let ring = NSBezierPath(ovalIn: rect.insetBy(dx: 1.75, dy: 1.75))
+            ring.lineWidth = 1.5
+            NSColor.black.set()
+            ring.stroke()
+            let center = NSPoint(x: rect.midX, y: rect.midY)
+            let wedge = NSBezierPath()
+            wedge.move(to: center)
+            wedge.appendArc(withCenter: center, radius: 4.5, startAngle: 90, endAngle: 90 - 360 * min(max(fraction, 0), 1), clockwise: true)
+            wedge.close()
+            wedge.fill()
+            return true
+        }
+        image.isTemplate = true
+        image.accessibilityDescription = "\(Int((fraction * 100).rounded()))% used"
+        return image
+    }
 }
 
 extension Int64 {
