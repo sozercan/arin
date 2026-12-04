@@ -237,6 +237,48 @@ private func scanWorktree(_ box: Sandbox, repo: String, path: String) async thro
         return repo
     }
 
+    @Test func mergedWorktreeBuildOutputIsPreselectedAfterADay() async throws {
+        let box = try Sandbox()
+        defer { box.cleanup() }
+        let repo = try await project(box, "app")
+        _ = try box.write("projects/app/package.json", "{}")
+        try await git(repo, "add", "package.json")
+        try await git(repo, "commit", "-q", "-m", "package")
+        try await git(repo, "worktree", "add", "-q", "-b", "done", "\(box.root)/projects/app.done")
+        try await git(repo, "worktree", "add", "-q", "-b", "wip", "\(box.root)/projects/app.wip")
+        try await git(repo, "worktree", "add", "-q", "-b", "hidden", "\(box.root)/projects/app.hidden")
+        try await git(repo, "config", "status.showUntrackedFiles", "no")
+        _ = try box.write("projects/app.hidden/notes.txt", "x")
+        try await git(repo, "worktree", "add", "-q", "-b", "assumed", "\(box.root)/projects/app.assumed")
+        try await git("\(box.root)/projects/app.assumed", "update-index", "--assume-unchanged", "README")
+        _ = try box.write("projects/app.assumed/README", "edited, but git status won't say")
+        _ = try box.write("projects/app.wip/feature.js", "x")
+        try await git("\(box.root)/projects/app.wip", "add", ".")
+        try await git("\(box.root)/projects/app.wip", "commit", "-q", "-m", "wip")
+        let old = Date().addingTimeInterval(-2 * 86400)
+        for name in ["app", "app.done", "app.wip", "app.hidden", "app.assumed"] {
+            _ = try box.write("projects/\(name)/node_modules/dep/index.js", "x")
+        }
+        for root in ["\(box.root)/projects", "\(repo)/.git"] {
+            let items = FileManager.default.enumerator(atPath: root)?.compactMap { $0 as? String } ?? []
+            for rel in items + [""] {
+                try FileManager.default.setAttributes([.modificationDate: old], ofItemAtPath: (root as NSString).appendingPathComponent(rel))
+            }
+        }
+
+        let found = try await ProjectArtifactRule().discover(context(box))
+        func item(_ name: String) throws -> Candidate {
+            try #require(found.first { $0.paths == ["\(box.root)/projects/\(name)/node_modules"] }, "\(name) not found")
+        }
+        let done = try item("app.done")
+        #expect(done.blockers.isEmpty && done.isDefaultSelected(at: .standard), "\(done.blockers)")
+        #expect(done.detail.contains("merged"))
+        for name in ["app", "app.wip", "app.hidden", "app.assumed"] {
+            let c = try item(name)
+            #expect(c.blockers.contains { $0.contains("not pre-selected") }, "\(name): \(c.blockers)")
+        }
+    }
+
     @Test func buildOutputThatHoldsWorkIsBlockedAndNotDeleted() async throws {
         let box = try Sandbox()
         defer { box.cleanup() }
@@ -572,6 +614,31 @@ private func scanWorktree(_ box: Sandbox, repo: String, path: String) async thro
         let result = await Executor(guardrails: box.guardrails).clean(orphaned, state: .empty)
         #expect(result.status == .skipped && result.message.contains("scan again"), "\(result.message)")
         #expect(FileInfo.exists(dir))
+    }
+
+    @Test func derivedDataWrittenDeepInsideIsNotIdle() async throws {
+        let box = try Sandbox()
+        defer { box.cleanup() }
+        let dd = "Library/Developer/Xcode/DerivedData"
+        let old = Date().addingTimeInterval(-86400)
+        for name in ["App-idle", "CompilationCache.noindex"] {
+            _ = try box.write("\(dd)/\(name)/a/b/blob", "x")
+            for rel in ["a/b/blob", "a/b", "a", ""] {
+                try FileManager.default.setAttributes([.modificationDate: old], ofItemAtPath: "\(box.root)/\(dd)/\(name)/\(rel)")
+            }
+        }
+        _ = try box.write("\(dd)/CompilationCache.noindex/a/b/fresh", "x")
+        try FileManager.default.setAttributes([.modificationDate: old], ofItemAtPath: "\(box.root)/\(dd)/CompilationCache.noindex/a/b")
+
+        let ctx = ScanContext(options: ScanOptions(home: box.root, tmpDir: "\(box.root)/tmp", projectRoots: [], keepListURL: nil),
+                              state: .empty, now: Date())
+        let found = try await DerivedDataRule().discover(ctx)
+        let stale = try #require(found.first { $0.id == "xcode.derived-data:stale" })
+        let recent = try #require(found.first { $0.id == "xcode.derived-data:recent" })
+        #expect(stale.paths == ["\(box.root)/\(dd)/App-idle"], "\(stale.paths)")
+        #expect(recent.paths == ["\(box.root)/\(dd)/CompilationCache.noindex"], "\(recent.paths)")
+        let result = await Executor(guardrails: box.guardrails).clean(stale, state: .empty)
+        #expect(result.status == .cleaned, "\(result.message)")
     }
 
     @Test func derivedDataForADeletedWorkspaceIsOrphaned() throws {

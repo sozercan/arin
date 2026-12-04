@@ -264,12 +264,14 @@ public struct ScanRecord: Codable, Sendable, Hashable {
     public var bytesByRule: [String: Int64]
     public var labels: [String: String]
     public var remoteHost: String?
+    public var ruleErrors: [String: String]?
 
     public init(_ report: ScanReport, ruleNames: [String: String] = [:]) {
         date = report.finishedAt
         freeBytes = report.disk.freeBytes
         totalBytes = report.disk.totalBytes
         remoteHost = report.remoteHost
+        ruleErrors = report.ruleErrors.isEmpty ? nil : report.ruleErrors
         var bytes: [String: Int64] = [:]
         var titles: [String: [String]] = [:]
         for candidate in report.candidates {
