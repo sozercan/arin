@@ -249,11 +249,14 @@ private func scanWorktree(_ box: Sandbox, repo: String, path: String) async thro
         try await git(repo, "worktree", "add", "-q", "-b", "hidden", "\(box.root)/projects/app.hidden")
         try await git(repo, "config", "status.showUntrackedFiles", "no")
         _ = try box.write("projects/app.hidden/notes.txt", "x")
+        try await git(repo, "worktree", "add", "-q", "-b", "assumed", "\(box.root)/projects/app.assumed")
+        try await git("\(box.root)/projects/app.assumed", "update-index", "--assume-unchanged", "README")
+        _ = try box.write("projects/app.assumed/README", "edited, but git status won't say")
         _ = try box.write("projects/app.wip/feature.js", "x")
         try await git("\(box.root)/projects/app.wip", "add", ".")
         try await git("\(box.root)/projects/app.wip", "commit", "-q", "-m", "wip")
         let old = Date().addingTimeInterval(-2 * 86400)
-        for name in ["app", "app.done", "app.wip", "app.hidden"] {
+        for name in ["app", "app.done", "app.wip", "app.hidden", "app.assumed"] {
             _ = try box.write("projects/\(name)/node_modules/dep/index.js", "x")
         }
         for root in ["\(box.root)/projects", "\(repo)/.git"] {
@@ -270,7 +273,7 @@ private func scanWorktree(_ box: Sandbox, repo: String, path: String) async thro
         let done = try item("app.done")
         #expect(done.blockers.isEmpty && done.isDefaultSelected(at: .standard), "\(done.blockers)")
         #expect(done.detail.contains("merged"))
-        for name in ["app", "app.wip", "app.hidden"] {
+        for name in ["app", "app.wip", "app.hidden", "app.assumed"] {
             let c = try item(name)
             #expect(c.blockers.contains { $0.contains("not pre-selected") }, "\(name): \(c.blockers)")
         }

@@ -245,17 +245,21 @@ actor MergedWorktrees {
         let (worktree, gitDir, common, head) = (parsed.lines[0], parsed.lines[1], parsed.lines[2], parsed.lines[3])
         guard Guardrails.canonical(gitDir) != Guardrails.canonical(common) else { return nil }
         let key = Guardrails.canonical(worktree)
-        if let task = worktrees[key] { return await task.value }
+        if let task = worktrees[key] { return await Self.value(task) }
         let task = Task<String?, Never> { await self.check(worktree: worktree, common: common, head: head) }
         worktrees[key] = task
-        return await task.value
+        return await Self.value(task)
+    }
+
+    private static func value<T: Sendable>(_ task: Task<T, Never>) async -> T {
+        await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
     }
 
     private func check(worktree: String, common: String, head: String) async -> String? {
         let status = await Shell.run(
             "git", ["--no-optional-locks", "-C", worktree, "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"], timeout: 60
         )
-        guard status.ok, status.lines.isEmpty else { return nil }
+        guard status.ok, status.lines.isEmpty, await GitSafety.worktreeRefusal(worktree) == nil else { return nil }
         let branch = await Shell.run("git", ["-C", worktree, "branch", "--show-current"], timeout: 10).lines.first
         let info = await info(Guardrails.canonical(common), checkout: worktree)
         guard let base = info.base else { return nil }
@@ -263,7 +267,7 @@ actor MergedWorktrees {
     }
 
     private func info(_ common: String, checkout: String) async -> RepoInfo {
-        if let task = repos[common] { return await task.value }
+        if let task = repos[common] { return await Self.value(task) }
         let checkPullRequests = checkPullRequests
         let task = Task<RepoInfo, Never> {
             let base = await WorktreeRule.defaultBranch(checkout)
@@ -271,7 +275,7 @@ actor MergedWorktrees {
             return (base, prs)
         }
         repos[common] = task
-        return await task.value
+        return await Self.value(task)
     }
 }
 
