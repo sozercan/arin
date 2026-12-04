@@ -574,6 +574,31 @@ private func scanWorktree(_ box: Sandbox, repo: String, path: String) async thro
         #expect(FileInfo.exists(dir))
     }
 
+    @Test func derivedDataWrittenDeepInsideIsNotIdle() async throws {
+        let box = try Sandbox()
+        defer { box.cleanup() }
+        let dd = "Library/Developer/Xcode/DerivedData"
+        let old = Date().addingTimeInterval(-86400)
+        for name in ["App-idle", "CompilationCache.noindex"] {
+            _ = try box.write("\(dd)/\(name)/a/b/blob", "x")
+            for rel in ["a/b/blob", "a/b", "a", ""] {
+                try FileManager.default.setAttributes([.modificationDate: old], ofItemAtPath: "\(box.root)/\(dd)/\(name)/\(rel)")
+            }
+        }
+        _ = try box.write("\(dd)/CompilationCache.noindex/a/b/fresh", "x")
+        try FileManager.default.setAttributes([.modificationDate: old], ofItemAtPath: "\(box.root)/\(dd)/CompilationCache.noindex/a/b")
+
+        let ctx = ScanContext(options: ScanOptions(home: box.root, tmpDir: "\(box.root)/tmp", projectRoots: [], keepListURL: nil),
+                              state: .empty, now: Date())
+        let found = try await DerivedDataRule().discover(ctx)
+        let stale = try #require(found.first { $0.id == "xcode.derived-data:stale" })
+        let recent = try #require(found.first { $0.id == "xcode.derived-data:recent" })
+        #expect(stale.paths == ["\(box.root)/\(dd)/App-idle"], "\(stale.paths)")
+        #expect(recent.paths == ["\(box.root)/\(dd)/CompilationCache.noindex"], "\(recent.paths)")
+        let result = await Executor(guardrails: box.guardrails).clean(stale, state: .empty)
+        #expect(result.status == .cleaned, "\(result.message)")
+    }
+
     @Test func derivedDataForADeletedWorkspaceIsOrphaned() throws {
         let box = try Sandbox()
         defer { box.cleanup() }

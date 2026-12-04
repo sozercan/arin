@@ -10,14 +10,14 @@ struct DerivedDataRule: Rule {
         let entries = FileInfo.children(root)
         guard !entries.isEmpty else { return [] }
         let sizes = await Size.allocated(entries)
-        let refusals = await concurrentMap(entries, limit: 4) { entry in
-            (entry, await GitSafety.repositoryRefusal(in: entry))
+        let checked = await concurrentMap(entries, limit: 4) { [activeWindow] entry in
+            (entry, await GitSafety.repositoryRefusal(in: entry), await FileInfo.hasRecentWrites(entry, within: activeWindow))
         }
         var orphaned: [String] = []
         var stale: [String] = []
         var recent: [String] = []
         var holdingWork: [(path: String, reason: String)] = []
-        for (entry, refusal) in refusals {
+        for (entry, refusal, written) in checked {
             if let refusal {
                 holdingWork.append((entry, refusal))
                 continue
@@ -26,9 +26,7 @@ struct DerivedDataRule: Rule {
                 orphaned.append(entry)
                 continue
             }
-            let activity = FileInfo.recentActivity(entry) ?? .distantPast
-            let active = ctx.now.timeIntervalSince(activity) < activeWindow || ctx.state.isBusy(entry)
-            if active { recent.append(entry) } else { stale.append(entry) }
+            if written || ctx.state.isBusy(entry) { recent.append(entry) } else { stale.append(entry) }
         }
         var result: [Candidate] = []
         if !orphaned.isEmpty {

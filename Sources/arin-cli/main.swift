@@ -204,12 +204,19 @@ func printHistory(json: Bool, remoteHost: String? = nil) {
         struct Output: Encodable {
             var cleanups: [CleanupRecord]
             var growth: [[String: String]]
+            var lastScanRuleErrors: [String: String]
         }
         printJSON(Output(
             cleanups: cleanups,
-            growth: growth.map { ["rule": $0.ruleID, "label": $0.label, "bytes": String($0.bytes)] }
+            growth: growth.map { ["rule": $0.ruleID, "label": $0.label, "bytes": String($0.bytes)] },
+            lastScanRuleErrors: scans.last?.ruleErrors ?? [:]
         ))
         return
+    }
+    if let last = scans.last, let errors = last.ruleErrors {
+        print("Rules that failed in the scan \(last.date.formatted(.relative(presentation: .named))):")
+        for (rule, error) in errors.sorted(by: { $0.key < $1.key }) { print("  \(rule): \(error)") }
+        print("")
     }
     if scans.count >= 2 {
         let previous = scans[scans.count - 2]

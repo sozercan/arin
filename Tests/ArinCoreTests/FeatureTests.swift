@@ -100,6 +100,19 @@ private func setModified(_ path: String, daysAgo: Double) throws {
         #expect(growth.first?.label == "go title")
     }
 
+    @Test func recordsRuleErrorsWithTheScan() throws {
+        let box = try Sandbox()
+        defer { box.cleanup() }
+        let history = History(url: URL(fileURLWithPath: "\(box.root)/history.jsonl"))
+        var failed = report(["go": 1], date: Date(timeIntervalSince1970: 1000))
+        failed.ruleErrors = ["Codex sessions": "database is locked"]
+        try history.append(.scan(ScanRecord(failed)))
+        try history.append(.scan(ScanRecord(report(["go": 1], date: Date(timeIntervalSince1970: 2000)))))
+        let scans = History.scans(history.load())
+        #expect(scans.first?.ruleErrors == ["Codex sessions": "database is locked"])
+        #expect(scans.last?.ruleErrors == nil)
+    }
+
     @Test func trimsTheOldestHalfAndSkipsTornLines() throws {
         let box = try Sandbox()
         defer { box.cleanup() }
