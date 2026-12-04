@@ -124,27 +124,11 @@ struct WorktreeRule: Rule {
         prs: [String: [(oid: String, number: Int)]],
         ctx: ScanContext
     ) async -> Candidate? {
-        guard let head = entry.head else { return nil }
-        var mergedBy: String?
-        let ancestor = await Shell.run("git", ["-C", repo, "merge-base", "--is-ancestor", head, base], timeout: 20)
-        if ancestor.status == 0 {
-            mergedBy = "already in \(base)"
-        } else if let branch = entry.branch, let matches = prs[branch] {
-            for pr in matches {
-                if pr.oid == head {
-                    mergedBy = "PR #\(pr.number) merged at this commit"
-                    break
-                }
-                let behind = await Shell.run("git", ["-C", repo, "merge-base", "--is-ancestor", head, pr.oid], timeout: 20)
-                if behind.status == 0 {
-                    mergedBy = "PR #\(pr.number) merged; this branch is behind its final commit"
-                    break
-                }
-            }
-        }
-        guard let mergedBy else { return nil }
+        guard let head = entry.head,
+              let mergedBy = await mergedBy(head: head, branch: entry.branch, repo: repo, base: base, prs: prs)
+        else { return nil }
 
-        let status = await Shell.run("git", ["-C", entry.path, "status", "--porcelain"], timeout: 60)
+        let status = await Shell.run("git", ["--no-optional-locks", "-C", entry.path, "status", "--porcelain"], timeout: 60)
         guard status.ok else { return nil }
         let dirty = status.lines.count
         var risk: Risk = dirty == 0 ? .safe : .review
@@ -177,6 +161,24 @@ struct WorktreeRule: Rule {
             lastModified: FileInfo.modified(entry.path),
             blockers: blockers
         )
+    }
+
+    static func mergedBy(
+        head: String,
+        branch: String?,
+        repo: String,
+        base: String,
+        prs: [String: [(oid: String, number: Int)]]
+    ) async -> String? {
+        let ancestor = await Shell.run("git", ["-C", repo, "merge-base", "--is-ancestor", head, base], timeout: 20)
+        if ancestor.status == 0 { return "already in \(base)" }
+        guard let branch, let matches = prs[branch] else { return nil }
+        for pr in matches {
+            if pr.oid == head { return "PR #\(pr.number) merged at this commit" }
+            let behind = await Shell.run("git", ["-C", repo, "merge-base", "--is-ancestor", head, pr.oid], timeout: 20)
+            if behind.status == 0 { return "PR #\(pr.number) merged; this branch is behind its final commit" }
+        }
+        return nil
     }
 
     static func defaultBranch(_ repo: String) async -> String? {

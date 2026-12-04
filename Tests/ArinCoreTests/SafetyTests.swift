@@ -237,6 +237,45 @@ private func scanWorktree(_ box: Sandbox, repo: String, path: String) async thro
         return repo
     }
 
+    @Test func mergedWorktreeBuildOutputIsPreselectedAfterADay() async throws {
+        let box = try Sandbox()
+        defer { box.cleanup() }
+        let repo = try await project(box, "app")
+        _ = try box.write("projects/app/package.json", "{}")
+        try await git(repo, "add", "package.json")
+        try await git(repo, "commit", "-q", "-m", "package")
+        try await git(repo, "worktree", "add", "-q", "-b", "done", "\(box.root)/projects/app.done")
+        try await git(repo, "worktree", "add", "-q", "-b", "wip", "\(box.root)/projects/app.wip")
+        try await git(repo, "worktree", "add", "-q", "-b", "hidden", "\(box.root)/projects/app.hidden")
+        try await git(repo, "config", "status.showUntrackedFiles", "no")
+        _ = try box.write("projects/app.hidden/notes.txt", "x")
+        _ = try box.write("projects/app.wip/feature.js", "x")
+        try await git("\(box.root)/projects/app.wip", "add", ".")
+        try await git("\(box.root)/projects/app.wip", "commit", "-q", "-m", "wip")
+        let old = Date().addingTimeInterval(-2 * 86400)
+        for name in ["app", "app.done", "app.wip", "app.hidden"] {
+            _ = try box.write("projects/\(name)/node_modules/dep/index.js", "x")
+        }
+        for root in ["\(box.root)/projects", "\(repo)/.git"] {
+            let items = FileManager.default.enumerator(atPath: root)?.compactMap { $0 as? String } ?? []
+            for rel in items + [""] {
+                try FileManager.default.setAttributes([.modificationDate: old], ofItemAtPath: (root as NSString).appendingPathComponent(rel))
+            }
+        }
+
+        let found = try await ProjectArtifactRule().discover(context(box))
+        func item(_ name: String) throws -> Candidate {
+            try #require(found.first { $0.paths == ["\(box.root)/projects/\(name)/node_modules"] }, "\(name) not found")
+        }
+        let done = try item("app.done")
+        #expect(done.blockers.isEmpty && done.isDefaultSelected(at: .standard), "\(done.blockers)")
+        #expect(done.detail.contains("merged"))
+        for name in ["app", "app.wip", "app.hidden"] {
+            let c = try item(name)
+            #expect(c.blockers.contains { $0.contains("not pre-selected") }, "\(name): \(c.blockers)")
+        }
+    }
+
     @Test func buildOutputThatHoldsWorkIsBlockedAndNotDeleted() async throws {
         let box = try Sandbox()
         defer { box.cleanup() }
