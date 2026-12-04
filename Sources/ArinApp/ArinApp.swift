@@ -27,7 +27,11 @@ struct ArinApp: App {
             MenuBarView()
                 .environment(model)
         } label: {
-            Label(model.disk.freeBytes.compactBytes, systemImage: model.isLowOnSpace ? "internaldrive.fill" : "internaldrive")
+            Label {
+                Text(model.disk.freeBytes.compactBytes)
+            } icon: {
+                Image(nsImage: TankIcon.image(usedFraction: model.disk.usedFraction))
+            }
         }
         .menuBarExtraStyle(.window)
 
