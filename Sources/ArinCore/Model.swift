@@ -267,4 +267,88 @@ public enum CandidateSelection {
         let wanted = Set(ids)
         return (candidates.filter { wanted.contains($0.id) }, unmatched)
     }
+
+    public static func leastRegret(
+        toFree targetBytes: Int64,
+        from candidates: [Candidate],
+        maxLevel: Level = .standard
+    ) -> [Candidate] {
+        guard targetBytes > 0 else { return [] }
+        let eligible = candidates
+            .filter { $0.isDefaultSelected(at: maxLevel) && $0.bytes > 0 }
+            .sorted { lhs, rhs in
+                if lhs.level != rhs.level { return lhs.level < rhs.level }
+                let lDate = lhs.lastModified ?? .distantPast
+                let rDate = rhs.lastModified ?? .distantPast
+                if lDate != rDate { return lDate < rDate }
+                return lhs.bytes > rhs.bytes
+            }
+        var picked: [Candidate] = []
+        var pickedPaths = Set<String>()
+        var pickedPathless = Set<String>()
+        var total: Int64 = 0
+        for candidate in eligible {
+            if total >= targetBytes { break }
+            if candidate.paths.isEmpty {
+                if pickedPathless.insert(candidate.id).inserted {
+                    picked.append(candidate)
+                    total += candidate.bytes
+                }
+                continue
+            }
+            let nestedInPicked = candidate.paths.allSatisfy { path in
+                pickedPaths.contains(path) || Self.hasAncestor(of: path, in: pickedPaths)
+            }
+            if nestedInPicked { continue }
+            var overlapsExisting = false
+            for p in candidate.paths {
+                if pickedPaths.contains(p) || Self.hasAncestor(of: p, in: pickedPaths) {
+                    overlapsExisting = true
+                    break
+                }
+            }
+            if !overlapsExisting {
+                let prefixes = candidate.paths.map { $0 == "/" ? "/" : $0 + "/" }
+                overlapsExisting = pickedPaths.contains { existing in
+                    prefixes.contains { existing.hasPrefix($0) }
+                }
+            }
+            if overlapsExisting { continue }
+            picked.append(candidate)
+            for p in candidate.paths { pickedPaths.insert(p) }
+            total += candidate.bytes
+        }
+        if total > targetBytes {
+            var indices = Array(picked.indices)
+            indices.sort { a, b in
+                let lhs = picked[a], rhs = picked[b]
+                if lhs.level != rhs.level { return lhs.level > rhs.level }
+                let lDate = lhs.lastModified ?? .distantPast
+                let rDate = rhs.lastModified ?? .distantPast
+                if lDate != rDate { return lDate > rDate }
+                return lhs.bytes < rhs.bytes
+            }
+            var dropped = Set<Int>()
+            var currentTotal = total
+            for idx in indices where picked[idx].level != .quick {
+                if currentTotal - picked[idx].bytes >= targetBytes {
+                    dropped.insert(idx)
+                    currentTotal -= picked[idx].bytes
+                }
+            }
+            picked = picked.enumerated().filter { !dropped.contains($0.offset) }.map(\.element)
+        }
+        return picked
+    }
+
+    private static func hasAncestor(of path: String, in paths: Set<String>) -> Bool {
+        var cur = (path as NSString).deletingLastPathComponent
+        while cur.count > 1 {
+            if paths.contains(cur) { return true }
+            let next = (cur as NSString).deletingLastPathComponent
+            if next == cur { break }
+            cur = next
+        }
+        return false
+    }
 }

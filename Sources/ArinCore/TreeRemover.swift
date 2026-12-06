@@ -47,9 +47,21 @@ public enum TreeRemover {
     static let refillRetries = 2
     static let maxDepth = 512
     static let stackSize = 32 << 20
+    static let workerCount = 4
+    private static let fdLimitOnce: Void = {
+        var rl = rlimit()
+        if getrlimit(RLIMIT_NOFILE, &rl) == 0 {
+            let want = min(rl.rlim_max, rlim_t(8192))
+            if rl.rlim_cur < want {
+                rl.rlim_cur = want
+                _ = setrlimit(RLIMIT_NOFILE, &rl)
+            }
+        }
+    }()
 
     public static func remove(_ path: String) async -> TreeRemoval {
-        await withCheckedContinuation { continuation in
+        _ = fdLimitOnce
+        return await withCheckedContinuation { continuation in
             let thread = Thread { continuation.resume(returning: removeSync(path)) }
             thread.stackSize = stackSize
             thread.start()
@@ -151,6 +163,7 @@ public enum TreeRemover {
         }
 
         var ok = true
+        var subdirs: [(name: [CChar], path: String)] = []
         for child in names {
             let display = path + "/" + String(decoding: child.dropLast().map { UInt8(bitPattern: $0) }, as: UTF8.self)
             var cst = stat()
@@ -166,8 +179,8 @@ public enum TreeRemover {
                     r.record(display, ELOOP)
                     r.unreadFolders += 1
                     ok = false
-                } else if !removeDirectory(parent: dfd, name: child, path: display, device: device, depth: depth + 1, into: &r) {
-                    ok = false
+                } else {
+                    subdirs.append((child, display))
                 }
             } else if unlinkat(dfd, child, 0) == 0 {
                 r.removedEntries += 1
@@ -177,10 +190,77 @@ public enum TreeRemover {
                 ok = false
             }
         }
+
+        if depth == 0, subdirs.count >= 2 {
+            let batch = ParallelRemovalBatch(items: subdirs, workerCount: min(workerCount, subdirs.count))
+            let group = DispatchGroup()
+            for worker in 0 ..< batch.workerCount {
+                group.enter()
+                let thread = Thread {
+                    var local = TreeRemoval()
+                    var localOK = true
+                    while let item = batch.next() {
+                        if !removeDirectory(parent: dfd, name: item.name, path: item.path, device: device, depth: depth + 1, into: &local) {
+                            localOK = false
+                        }
+                    }
+                    batch.finish(worker: worker, removal: local, ok: localOK)
+                    group.leave()
+                }
+                thread.stackSize = stackSize
+                thread.start()
+            }
+            group.wait()
+            let (partials, allOK) = batch.results()
+            for partial in partials { r.merge(partial) }
+            if !allOK { ok = false }
+        } else {
+            for item in subdirs {
+                if !removeDirectory(parent: dfd, name: item.name, path: item.path, device: device, depth: depth + 1, into: &r) {
+                    ok = false
+                }
+            }
+        }
         return ok
     }
 
     private static func allocated(_ st: stat) -> Int64 { Int64(st.st_blocks) * 512 }
+}
+
+private final class ParallelRemovalBatch: @unchecked Sendable {
+    typealias Subdir = (name: [CChar], path: String)
+    let workerCount: Int
+    private let items: [Subdir]
+    private let lock = NSLock()
+    private var nextIndex = 0
+    private var partials: [TreeRemoval]
+    private var allOK = true
+
+    init(items: [Subdir], workerCount: Int) {
+        self.items = items
+        self.workerCount = workerCount
+        self.partials = [TreeRemoval](repeating: TreeRemoval(), count: workerCount)
+    }
+
+    func next() -> Subdir? {
+        lock.withLock {
+            guard nextIndex < items.count else { return nil }
+            let item = items[nextIndex]
+            nextIndex += 1
+            return item
+        }
+    }
+
+    func finish(worker: Int, removal: TreeRemoval, ok: Bool) {
+        lock.withLock {
+            partials[worker] = removal
+            if !ok { allOK = false }
+        }
+    }
+
+    func results() -> ([TreeRemoval], Bool) {
+        lock.withLock { (partials, allOK) }
+    }
 }
 
 public enum RemovalAdvice {

@@ -1,37 +1,42 @@
 import Foundation
 
 public enum Size {
-    public static func allocated(_ paths: [String], timeout: TimeInterval = 180) async -> [String: Int64] {
+    public static func allocated(_ paths: [String], timeout: TimeInterval = 180, useCache: Bool = true) async -> [String: Int64] {
         let existing = paths.filter { FileManager.default.fileExists(atPath: $0) || FileInfo.isSymlink($0) }
         guard !existing.isEmpty else { return [:] }
         let deadline = Date().addingTimeInterval(timeout)
         let measured = await concurrentMap(existing, limit: 4) { path -> (String, Int64?) in
-            (path, await measure(path, deadline: deadline))
+            (path, await measure(path, deadline: deadline, useCache: useCache))
         }
         var sizes: [String: Int64] = [:]
         for (path, bytes) in measured { if let bytes { sizes[path] = bytes } }
         return sizes
     }
 
-    static func measure(_ path: String, deadline: Date) async -> Int64? {
+    static func measure(_ path: String, deadline: Date, useCache: Bool = true) async -> Int64? {
+        if useCache, let cached = SizeCache.shared.lookup(path) { return cached }
         let flag = CancelFlag()
-        return await withTaskCancellationHandler {
+        let result = await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 DispatchQueue.global(qos: .utility).async {
-                    continuation.resume(returning: DiskUsage.measure(path, deadline: deadline, cancelled: flag))
+                    continuation.resume(returning: DiskUsage.measureDetailed(path, deadline: deadline, cancelled: flag))
                 }
             }
         } onCancel: {
             flag.set()
         }
+        if useCache, let result, !result.hasExternalSharedData {
+            SizeCache.shared.store(path, bytes: result.bytes)
+        }
+        return result?.bytes
     }
 
-    public static func allocated(_ path: String, timeout: TimeInterval = 180) async -> Int64 {
-        await allocated([path], timeout: timeout)[path] ?? 0
+    public static func allocated(_ path: String, timeout: TimeInterval = 180, useCache: Bool = true) async -> Int64 {
+        await allocated([path], timeout: timeout, useCache: useCache)[path] ?? 0
     }
 
-    public static func total(_ paths: [String], timeout: TimeInterval = 180) async -> Int64 {
-        await allocated(paths, timeout: timeout).values.reduce(0, +)
+    public static func total(_ paths: [String], timeout: TimeInterval = 180, useCache: Bool = true) async -> Int64 {
+        await allocated(paths, timeout: timeout, useCache: useCache).values.reduce(0, +)
     }
 
     public static func children(of dir: String, timeout: TimeInterval = 180) async -> [(path: String, bytes: Int64)] {

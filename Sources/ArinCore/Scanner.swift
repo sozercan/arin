@@ -36,7 +36,12 @@ public struct ScanOptions: Sendable {
     }
 
     public static func defaultProjectRoots(home: String) -> [String] {
-        let candidates = ["projects", "go/src", "Developer", "src", "code", "dev", "repos", "work", ".t3/worktrees"]
+        let candidates = [
+            "projects", "go/src", "Developer", "src", "code", "dev", "repos", "work",
+            ".t3/worktrees", ".claude-squad/worktrees", ".windsurf/worktrees",
+            ".local/share/opencode/worktree", ".cmux/src", ".mux/src",
+            ".config/container-use/worktrees",
+        ]
             .map { "\(home)/\($0)" }
             .filter { FileInfo.isDirectory($0) }
         return uniqueDirectories(candidates)
@@ -94,6 +99,14 @@ public struct Scanner: Sendable {
 
     public func scan(progress: (@Sendable (ScanEvent) -> Void)? = nil) async -> ScanReport {
         let started = Date()
+        let cacheEnabled = options.home == NSHomeDirectory()
+        if cacheEnabled {
+            let roots = Array(Set([options.home, options.tmpDir, options.sharedTmpDir] + options.projectRoots))
+            SizeCache.shared.prepare(roots: roots)
+        }
+        defer {
+            if cacheEnabled { SizeCache.shared.finishScan() }
+        }
         let state = await SystemState.capture()
         let ctx = ScanContext(options: options, state: state, now: started)
         progress?(.started(rules: rules.count))

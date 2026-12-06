@@ -85,6 +85,7 @@ public struct Executor: Sendable {
                     result = Self.skipped(candidate, "contains \(inside.title)\(KeepList.keptBlockerSuffix)")
                 } else {
                     result = await clean(candidate, state: state)
+                    SizeCache.shared.invalidate(Self.targets(of: candidate))
                 }
             }
             if result.stoppedRun == true { stoppedBy = candidate.title }
@@ -489,14 +490,14 @@ public struct Executor: Sendable {
         } else {
             item.status = .partial
         }
-        let left = await Size.total(candidate.paths)
+        let left = await Size.total(candidate.paths, useCache: false)
         item.estimatedBytes = max(0, candidate.bytes - left)
         return item
     }
 
     static func targetsMostlyGone(_ candidate: Candidate) async -> Bool {
         guard !candidate.paths.isEmpty, candidate.bytes > 0 else { return false }
-        let remaining = await Size.total(candidate.paths)
+        let remaining = await Size.total(candidate.paths, useCache: false)
         return remaining * 4 < candidate.bytes
     }
 
@@ -548,7 +549,7 @@ public struct Executor: Sendable {
         } else {
             item.status = .partial
             item.message = "removed \(removal.removedEntries) entries, left \(removal.problems)"
-            let left = await Size.allocated(paths)
+            let left = await Size.allocated(paths, useCache: false)
             let measured = paths.allSatisfy { path in
                 var st = stat()
                 return left[path] != nil || (lstat(path, &st) != 0 && errno == ENOENT)
