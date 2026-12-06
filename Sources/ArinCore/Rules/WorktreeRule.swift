@@ -218,10 +218,10 @@ struct WorktreeRule: Rule {
 
         let diff = await Shell.run(
             "git",
-            ["--no-optional-locks", "--literal-pathspecs", "-C", repo, "diff-tree", "-r", "--name-only", base, head, "--"] + paths,
+            ["--no-optional-locks", "--literal-pathspecs", "-C", repo, "diff-tree", "-r", "--quiet", base, head, "--"] + paths,
             timeout: 20
         )
-        if diff.ok, diff.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if diff.status == 0 {
             return "changes are already in \(base) (squash or rebase merge)"
         }
         return nil
