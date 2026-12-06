@@ -175,6 +175,28 @@ public enum Catalog {
             blockingProcesses: ["java"]
         ),
         KnownPathRule(
+            id: "claude.mcp-logs",
+            name: "Claude Code MCP logs",
+            detail: "MCP server logs Claude Code writes per project on every session.",
+            category: .agentData,
+            paths: ["Library/Caches/claude-cli-nodejs"],
+            minIdleSeconds: 3600
+        ),
+        KnownPathRule(
+            id: "claude.scratch",
+            name: "Claude Code scratch caches",
+            detail: "Temporary debug logs, shell snapshots, paste cache, and update staging older than a week.",
+            category: .agentData,
+            paths: [
+                ".claude/shell-snapshots/*",
+                ".claude/debug/*",
+                ".claude/paste-cache/*",
+                ".claude/session-env/*",
+                ".cache/claude/staging/*",
+            ],
+            minIdleSeconds: 7 * 86400
+        ),
+        KnownPathRule(
             id: "codex.runtime-installs",
             name: "Leftover Codex runtime installs",
             detail: "Partial install folders. The active `codex-primary-runtime` is not touched.",

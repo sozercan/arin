@@ -14,8 +14,9 @@ public enum Size {
     }
 
     static func measure(_ path: String, deadline: Date) async -> Int64? {
+        if let cached = SizeCache.shared.lookup(path) { return cached }
         let flag = CancelFlag()
-        return await withTaskCancellationHandler {
+        let result = await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 DispatchQueue.global(qos: .utility).async {
                     continuation.resume(returning: DiskUsage.measure(path, deadline: deadline, cancelled: flag))
@@ -24,6 +25,8 @@ public enum Size {
         } onCancel: {
             flag.set()
         }
+        if let result { SizeCache.shared.store(path, bytes: result) }
+        return result
     }
 
     public static func allocated(_ path: String, timeout: TimeInterval = 180) async -> Int64 {

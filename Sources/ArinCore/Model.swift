@@ -267,4 +267,50 @@ public enum CandidateSelection {
         let wanted = Set(ids)
         return (candidates.filter { wanted.contains($0.id) }, unmatched)
     }
+
+    public static func leastRegret(
+        toFree targetBytes: Int64,
+        from candidates: [Candidate],
+        maxLevel: Level = .standard
+    ) -> [Candidate] {
+        guard targetBytes > 0 else { return [] }
+        let eligible = candidates
+            .filter { $0.isDefaultSelected(at: maxLevel) && $0.bytes > 0 }
+            .sorted { lhs, rhs in
+                if lhs.level != rhs.level { return lhs.level < rhs.level }
+                let lDate = lhs.lastModified ?? .distantPast
+                let rDate = rhs.lastModified ?? .distantPast
+                if lDate != rDate { return lDate < rDate }
+                return lhs.bytes > rhs.bytes
+            }
+        var picked: [Candidate] = []
+        var total: Int64 = 0
+        for candidate in eligible {
+            if total >= targetBytes { break }
+            picked.append(candidate)
+            total = picked.dedupedBytes
+        }
+        if total > targetBytes {
+            var indices = Array(picked.indices)
+            indices.sort { a, b in
+                let lhs = picked[a], rhs = picked[b]
+                if lhs.level != rhs.level { return lhs.level > rhs.level }
+                let lDate = lhs.lastModified ?? .distantPast
+                let rDate = rhs.lastModified ?? .distantPast
+                if lDate != rDate { return lDate > rDate }
+                return lhs.bytes < rhs.bytes
+            }
+            var dropped = Set<Int>()
+            for idx in indices where picked[idx].level != .quick {
+                var trial = dropped
+                trial.insert(idx)
+                let remaining = picked.enumerated().filter { !trial.contains($0.offset) }.map(\.element)
+                if remaining.dedupedBytes >= targetBytes {
+                    dropped = trial
+                }
+            }
+            picked = picked.enumerated().filter { !dropped.contains($0.offset) }.map(\.element)
+        }
+        return picked
+    }
 }

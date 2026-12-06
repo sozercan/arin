@@ -30,6 +30,7 @@ options:
                                 deleted folders untouched this long (30 to 3650; default: 30 for Codex)
   --ids a,b                     clean/plan: exactly these candidate ids instead of the pre-selection;
                                 with --plan, only these items from the plan
+  --free SIZE                   clean/plan: pick least-regret candidates until SIZE is reached (e.g. 20GiB, 30GB)
   --plan FILE                   clean: run a saved plan; items that changed since are refused
   --out FILE                    plan: write here instead of stdout
   --remove                      keep: take the IDs off the keep list
@@ -52,6 +53,7 @@ struct Args {
     var effort: String?
     var roots: [String]?
     var ids: [String]?
+    var freeTarget: Int64?
     var plan: String?
     var out: String?
     var remove = false
@@ -104,6 +106,12 @@ struct Args {
             case "--ids":
                 ids = try value(arg).split(separator: ",").map(String.init)
                 if ids?.isEmpty == true { throw CLIError("--ids needs at least one candidate id") }
+            case "--free":
+                let v = try value(arg)
+                guard let parsed = ByteSize.parse(v), parsed > 0 else {
+                    throw CLIError("--free needs a positive size such as 20GiB or 30GB, got \(v)")
+                }
+                freeTarget = parsed
             case "--plan": plan = (try value(arg) as NSString).expandingTildeInPath
             case "--out": out = (try value(arg) as NSString).expandingTildeInPath
             case "--remove": remove = true
@@ -186,13 +194,18 @@ func record(_ entry: HistoryEntry) {
 }
 
 func chosen(_ report: ScanReport, _ args: Args) -> [Candidate]? {
-    guard let ids = args.ids else { return report.candidates.filter { $0.isDefaultSelected(at: args.level) } }
-    let (picked, unmatched) = CandidateSelection.pick(ids, from: report.candidates)
-    guard unmatched.isEmpty else {
-        for id in unmatched { eprint("  no candidate \(id) in this scan (gone, or under the size cutoff)") }
-        return nil
+    if let ids = args.ids {
+        let (picked, unmatched) = CandidateSelection.pick(ids, from: report.candidates)
+        guard unmatched.isEmpty else {
+            for id in unmatched { eprint("  no candidate \(id) in this scan (gone, or under the size cutoff)") }
+            return nil
+        }
+        return picked
     }
-    return picked
+    if let target = args.freeTarget {
+        return CandidateSelection.leastRegret(toFree: target, from: report.candidates, maxLevel: args.level)
+    }
+    return report.candidates.filter { $0.isDefaultSelected(at: args.level) }
 }
 
 func printHistory(json: Bool, remoteHost: String? = nil) {
@@ -200,15 +213,21 @@ func printHistory(json: Bool, remoteHost: String? = nil) {
     let scans = History.scans(entries).filter { $0.remoteHost == remoteHost }
     let cleanups = History.cleanups(entries).filter { $0.remoteHost == remoteHost }
     let growth = scans.count >= 2 ? History.growth(from: scans[scans.count - 2], to: scans[scans.count - 1]) : []
+    let anomalies = History.anomalies(in: scans)
+    let forecast = History.forecast(from: scans)
     if json {
         struct Output: Encodable {
             var cleanups: [CleanupRecord]
             var growth: [[String: String]]
+            var anomalies: [GrowthAnomaly]
+            var forecast: SpaceForecast?
             var lastScanRuleErrors: [String: String]
         }
         printJSON(Output(
             cleanups: cleanups,
             growth: growth.map { ["rule": $0.ruleID, "label": $0.label, "bytes": String($0.bytes)] },
+            anomalies: anomalies,
+            forecast: forecast,
             lastScanRuleErrors: scans.last?.ruleErrors ?? [:]
         ))
         return
@@ -216,6 +235,11 @@ func printHistory(json: Bool, remoteHost: String? = nil) {
     if let last = scans.last, let errors = last.ruleErrors {
         print("Rules that failed in the scan \(last.date.formatted(.relative(presentation: .named))):")
         for (rule, error) in errors.sorted(by: { $0.key < $1.key }) { print("  \(rule): \(error)") }
+        print("")
+    }
+    if let forecast {
+        print("Forecast: \(forecast.message)")
+        for anomaly in anomalies { print("  ⚠︎ \(anomaly.message)") }
         print("")
     }
     if scans.count >= 2 {
@@ -401,6 +425,10 @@ func main() async -> Int32 {
     }
     if args.command != "keep", let extra = args.positional.dropFirst(args.command == "uninstall" ? 1 : 0).first {
         eprint("unknown argument \(extra)\n\n\(usage)")
+        return 2
+    }
+    if args.freeTarget != nil, args.ids != nil || args.plan != nil {
+        eprint("--free cannot be combined with --ids or --plan.")
         return 2
     }
     if args.host != nil, !["scan", "plan", "clean", "disk", "history", "keep"].contains(args.command) {

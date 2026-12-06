@@ -81,7 +81,7 @@ struct WorktreeRule: Rule {
             ))
         }
 
-        let list = await Shell.run("git", ["-C", repo, "worktree", "list", "--porcelain"], timeout: 30)
+        let list = await Shell.run("git", ["--no-optional-locks", "-C", repo, "worktree", "list", "--porcelain"], timeout: 30)
         guard list.ok else { return result }
         let entries = WorktreeEntry.parse(list.stdout)
         let linked = entries.dropFirst().filter { !$0.bare }
@@ -170,46 +170,145 @@ struct WorktreeRule: Rule {
         base: String,
         prs: [String: [(oid: String, number: Int)]]
     ) async -> String? {
-        let ancestor = await Shell.run("git", ["-C", repo, "merge-base", "--is-ancestor", head, base], timeout: 20)
+        let ancestor = await Shell.run("git", ["--no-optional-locks", "-C", repo, "merge-base", "--is-ancestor", head, base], timeout: 20)
         if ancestor.status == 0 { return "already in \(base)" }
-        guard let branch, let matches = prs[branch] else { return nil }
+        guard let branch else { return nil }
+        if let local = await landedLocally(head: head, repo: repo, base: base) {
+            return local
+        }
+        guard let matches = prs[branch] else { return nil }
         for pr in matches {
             if pr.oid == head { return "PR #\(pr.number) merged at this commit" }
-            let behind = await Shell.run("git", ["-C", repo, "merge-base", "--is-ancestor", head, pr.oid], timeout: 20)
+            let behind = await Shell.run("git", ["--no-optional-locks", "-C", repo, "merge-base", "--is-ancestor", head, pr.oid], timeout: 20)
             if behind.status == 0 { return "PR #\(pr.number) merged; this branch is behind its final commit" }
         }
         return nil
     }
 
+    static func landedLocally(head: String, repo: String, base: String) async -> String? {
+        let aheadResult = await Shell.run(
+            "git",
+            ["--no-optional-locks", "-C", repo, "rev-list", "--count", "\(base)..\(head)"],
+            timeout: 10
+        )
+        guard aheadResult.ok,
+              let aheadText = aheadResult.lines.first?.trimmingCharacters(in: .whitespaces),
+              let ahead = Int(aheadText),
+              ahead > 0, ahead <= 500
+        else { return nil }
+
+        let mergeBase = await Shell.run(
+            "git",
+            ["--no-optional-locks", "-C", repo, "merge-base", base, head],
+            timeout: 10
+        )
+        guard mergeBase.ok,
+              let common = mergeBase.lines.first?.trimmingCharacters(in: .whitespaces),
+              !common.isEmpty
+        else { return nil }
+
+        let changed = await Shell.run(
+            "git",
+            ["--no-optional-locks", "-C", repo, "diff-tree", "-r", "--name-only", "-z", common, head],
+            timeout: 20
+        )
+        guard changed.ok else { return nil }
+        let paths = changed.stdout.split(separator: "\0").map(String.init).filter { !$0.isEmpty }
+        guard !paths.isEmpty, paths.count <= 2000 else { return nil }
+
+        let diff = await Shell.run(
+            "git",
+            ["--no-optional-locks", "--literal-pathspecs", "-C", repo, "diff-tree", "-r", "--name-only", base, head, "--"] + paths,
+            timeout: 20
+        )
+        if diff.ok, diff.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return "changes are already in \(base) (squash or rebase merge)"
+        }
+        return nil
+    }
+
     static func defaultBranch(_ repo: String) async -> String? {
-        let head = await Shell.run("git", ["-C", repo, "symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD"], timeout: 10)
+        let head = await Shell.run("git", ["--no-optional-locks", "-C", repo, "symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD"], timeout: 10)
         if head.ok, let ref = head.lines.first { return ref }
         for ref in ["origin/main", "origin/master", "main", "master"] {
-            let verify = await Shell.run("git", ["-C", repo, "rev-parse", "--verify", "-q", ref], timeout: 10)
+            let verify = await Shell.run("git", ["--no-optional-locks", "-C", repo, "rev-parse", "--verify", "-q", ref], timeout: 10)
             if verify.ok { return ref }
         }
         return nil
     }
 
-    struct PR: Decodable {
+    struct PR: Codable, Sendable, Equatable {
         var number: Int
         var headRefName: String
         var headRefOid: String
     }
 
-    static func mergedPRs(_ repo: String) async -> [String: [(oid: String, number: Int)]] {
+    static func mergedPRs(_ repo: String, cacheURL: URL = MergedPRCache.defaultURL, now: Date = Date()) async -> [String: [(oid: String, number: Int)]] {
         guard Shell.which("gh") != nil else { return [:] }
-        let remote = await Shell.run("git", ["-C", repo, "remote", "get-url", "origin"], timeout: 10)
+        let remote = await Shell.run("git", ["--no-optional-locks", "-C", repo, "remote", "get-url", "origin"], timeout: 10)
         guard remote.ok, remote.stdout.contains("github.com") else { return [:] }
+        let repoKey = Guardrails.canonical(repo)
+        if let cached = MergedPRCache.load(from: cacheURL).fresh(for: repoKey, now: now) {
+            return prMap(cached)
+        }
         let result = await Shell.run(
             "gh",
             ["pr", "list", "--state", "merged", "--limit", "1000", "--json", "number,headRefName,headRefOid"],
             cwd: repo,
             timeout: 90
         )
-        guard result.ok, let prs = try? JSONDecoder().decode([PR].self, from: Data(result.stdout.utf8)) else { return [:] }
+        guard result.ok, let prs = try? JSONDecoder().decode([PR].self, from: Data(result.stdout.utf8)) else {
+            MergedPRCache.record(repoKey: repoKey, prs: nil, failed: true, at: cacheURL, now: now)
+            return [:]
+        }
+        MergedPRCache.record(repoKey: repoKey, prs: prs, failed: false, at: cacheURL, now: now)
+        return prMap(prs)
+    }
+
+    private static func prMap(_ prs: [PR]) -> [String: [(oid: String, number: Int)]] {
         var map: [String: [(oid: String, number: Int)]] = [:]
         for pr in prs { map[pr.headRefName, default: []].append((pr.headRefOid, pr.number)) }
         return map
+    }
+}
+
+struct MergedPRCache: Codable, Sendable {
+    struct Entry: Codable, Sendable {
+        var checkedAt: Date
+        var prs: [WorktreeRule.PR]
+        var failed: Bool
+    }
+
+    var entries: [String: Entry] = [:]
+
+    static var defaultURL: URL { ArinStore.directory.appendingPathComponent("pr-cache.json") }
+    static let successTTL: TimeInterval = 20 * 60
+    static let failureTTL: TimeInterval = 2 * 3600
+    static let maxAge: TimeInterval = 60 * 86400
+
+    static func load(from url: URL = defaultURL) -> MergedPRCache {
+        guard let data = try? Data(contentsOf: url),
+              let cache = try? ArinStore.decoder.decode(MergedPRCache.self, from: data)
+        else { return MergedPRCache() }
+        return cache
+    }
+
+    func fresh(for repoKey: String, now: Date) -> [WorktreeRule.PR]? {
+        guard let entry = entries[repoKey] else { return nil }
+        let ttl = entry.failed ? Self.failureTTL : Self.successTTL
+        guard now.timeIntervalSince(entry.checkedAt) < ttl else { return nil }
+        return entry.prs
+    }
+
+    static func record(repoKey: String, prs: [WorktreeRule.PR]?, failed: Bool, at url: URL = defaultURL, now: Date = Date()) {
+        try? ArinStore.withLock(url) {
+            var cache = load(from: url)
+            let merged = prs ?? cache.entries[repoKey]?.prs ?? []
+            cache.entries[repoKey] = Entry(checkedAt: now, prs: merged, failed: failed)
+            cache.entries = cache.entries.filter { now.timeIntervalSince($0.value.checkedAt) < maxAge }
+            if let data = try? ArinStore.encoder.encode(cache) {
+                try? ArinStore.write(data, to: url)
+            }
+        }
     }
 }

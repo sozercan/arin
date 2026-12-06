@@ -328,6 +328,23 @@ public struct Growth: Sendable, Hashable {
     public var bytes: Int64
 }
 
+public struct GrowthAnomaly: Codable, Sendable, Hashable {
+    public var kind: String
+    public var ruleID: String?
+    public var label: String
+    public var deltaBytes: Int64
+    public var currentBytes: Int64
+    public var message: String
+}
+
+public struct SpaceForecast: Codable, Sendable, Hashable {
+    public var freeBytes: Int64
+    public var changePerDayBytes: Int64?
+    public var daysUntilFull: Double?
+    public var basedOnDays: Int
+    public var message: String
+}
+
 public struct History: Sendable {
     public var url: URL
     public var maxBytes: Int
@@ -393,6 +410,107 @@ public struct History: Sendable {
             return Growth(ruleID: rule, label: current.labels[rule] ?? rule, bytes: delta)
         }
         .sorted { $0.bytes > $1.bytes }
+    }
+
+    public static func baseline(in scans: [ScanRecord], before current: ScanRecord, window: TimeInterval) -> ScanRecord? {
+        let minAge = window * 5.0 / 6.0
+        return scans
+            .filter { current.date.timeIntervalSince($0.date) >= minAge }
+            .min { abs(current.date.timeIntervalSince($0.date) - window) < abs(current.date.timeIntervalSince($1.date) - window) }
+    }
+
+    public static func anomalies(in scans: [ScanRecord]) -> [GrowthAnomaly] {
+        let sorted = scans.sorted { $0.date < $1.date }
+        guard let current = sorted.last,
+              let day = baseline(in: sorted, before: current, window: 86400)
+        else { return [] }
+        let anomalyBytes: Int64 = 5_000_000_000
+        let anomalyDoubledBytes: Int64 = 2_000_000_000
+        let freeDropBytes: Int64 = 20_000_000_000
+
+        var grew: [(ruleID: String, label: String, delta: Int64, current: Int64)] = []
+        for (ruleID, nowBytes) in current.bytesByRule {
+            let before = day.bytesByRule[ruleID] ?? 0
+            let delta = nowBytes - before
+            let doubled = before > 0 && nowBytes >= before * 2
+            if delta >= anomalyBytes || (delta >= anomalyDoubledBytes && (doubled || before == 0)) {
+                let label = current.labels[ruleID] ?? ruleID
+                grew.append((ruleID, label, delta, nowBytes))
+            }
+        }
+        grew.sort { $0.delta > $1.delta }
+        var out: [GrowthAnomaly] = grew.prefix(5).map { item in
+            GrowthAnomaly(
+                kind: "rule-growth",
+                ruleID: item.ruleID,
+                label: item.label,
+                deltaBytes: item.delta,
+                currentBytes: item.current,
+                message: "\(item.label) grew \(item.delta.formattedBytes) since yesterday (now \(item.current.formattedBytes))"
+            )
+        }
+        let drop = day.freeBytes - current.freeBytes
+        if drop >= freeDropBytes {
+            out.append(GrowthAnomaly(
+                kind: "free-drop",
+                ruleID: nil,
+                label: "Free space",
+                deltaBytes: -drop,
+                currentBytes: current.freeBytes,
+                message: "Free space dropped \(drop.formattedBytes) since yesterday"
+            ))
+        }
+        return out
+    }
+
+    public static func forecast(from scans: [ScanRecord]) -> SpaceForecast? {
+        let sorted = scans.sorted { $0.date < $1.date }
+        guard let current = sorted.last else { return nil }
+        let daySeconds = 86400.0
+        let cutoff = current.date.addingTimeInterval(-14 * daySeconds)
+        var daily: [Int64: (time: Double, free: Double)] = [:]
+        for scan in sorted where scan.date >= cutoff && scan.date <= current.date {
+            let t = scan.date.timeIntervalSince1970
+            let bucket = Int64(floor(t / daySeconds))
+            daily[bucket] = (t / daySeconds, Double(scan.freeBytes))
+        }
+        let points = daily.keys.sorted().compactMap { daily[$0] }
+        let span = (points.last?.time ?? 0) - (points.first?.time ?? 0)
+        guard points.count >= 3, span >= 2.0 else {
+            return SpaceForecast(
+                freeBytes: current.freeBytes,
+                changePerDayBytes: nil,
+                daysUntilFull: nil,
+                basedOnDays: Int(span.rounded()),
+                message: "Not enough history yet; Arin needs a few days of scans to estimate."
+            )
+        }
+        let n = Double(points.count)
+        let meanX = points.reduce(0.0) { $0 + $1.time } / n
+        let meanY = points.reduce(0.0) { $0 + $1.free } / n
+        let sxx = points.reduce(0.0) { $0 + pow($1.time - meanX, 2) }
+        let sxy = points.reduce(0.0) { $0 + ($1.time - meanX) * ($1.free - meanY) }
+        let perDay = sxx > 0 ? sxy / sxx : 0.0
+        let days: Double? = perDay < -100_000_000.0 ? max(Double(current.freeBytes) / -perDay, 0.0) : nil
+        let message: String
+        if let days {
+            if days < 1.0 {
+                message = "At this pace the disk fills within a day"
+            } else {
+                message = "At this pace the disk fills in about \(Int(days.rounded())) days"
+            }
+        } else if perDay > 100_000_000.0 {
+            message = "Free space has been growing"
+        } else {
+            message = "Free space is steady"
+        }
+        return SpaceForecast(
+            freeBytes: current.freeBytes,
+            changePerDayBytes: Int64(perDay.rounded()),
+            daysUntilFull: days.map { ($0 * 10.0).rounded() / 10.0 },
+            basedOnDays: Int(span.rounded()),
+            message: message
+        )
     }
 }
 

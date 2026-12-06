@@ -139,9 +139,9 @@ struct ProjectArtifactRule: Rule {
             return files.contains { $0.hasSuffix(".tf") } ? .terraform : nil
         case "bin":
             guard has(".git"), has("go.mod") || has("Makefile") else { return nil }
-            let ignored = await Shell.run("git", ["-C", parent, "check-ignore", "-q", "bin"], timeout: 10)
+            let ignored = await Shell.run("git", ["--no-optional-locks", "-C", parent, "check-ignore", "-q", "bin"], timeout: 10)
             guard ignored.status == 0 else { return nil }
-            let tracked = await Shell.run("git", ["-C", parent, "ls-files", "--", "bin"], timeout: 10)
+            let tracked = await Shell.run("git", ["--no-optional-locks", "-C", parent, "ls-files", "--", "bin"], timeout: 10)
             return tracked.ok && tracked.stdout.isEmpty ? .bin : nil
         default:
             return isTaggedCache(path) ? .taggedCache : nil
@@ -238,7 +238,7 @@ actor MergedWorktrees {
     func mergedBy(_ dir: String) async -> String? {
         let parsed = await Shell.run(
             "git",
-            ["-C", dir, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-dir", "--git-common-dir", "HEAD"],
+            ["--no-optional-locks", "-C", dir, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-dir", "--git-common-dir", "HEAD"],
             timeout: 20
         )
         guard parsed.ok, parsed.lines.count == 4 else { return nil }
@@ -260,7 +260,7 @@ actor MergedWorktrees {
             "git", ["--no-optional-locks", "-C", worktree, "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"], timeout: 60
         )
         guard status.ok, status.lines.isEmpty, await GitSafety.worktreeRefusal(worktree) == nil else { return nil }
-        let branch = await Shell.run("git", ["-C", worktree, "branch", "--show-current"], timeout: 10).lines.first
+        let branch = await Shell.run("git", ["--no-optional-locks", "-C", worktree, "branch", "--show-current"], timeout: 10).lines.first
         let info = await info(Guardrails.canonical(common), checkout: worktree)
         guard let base = info.base else { return nil }
         return await WorktreeRule.mergedBy(head: head, branch: branch, repo: worktree, base: base, prs: info.prs)

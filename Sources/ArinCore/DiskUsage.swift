@@ -3,29 +3,320 @@ import Foundation
 
 enum DiskUsage {
     static func measure(_ path: String, deadline: Date, cancelled: CancelFlag) -> Int64? {
-        guard let root = strdup(path) else { return nil }
-        defer { free(root) }
-        var roots: [UnsafeMutablePointer<CChar>?] = [root, nil]
-        guard let fts = fts_open(&roots, FTS_PHYSICAL | FTS_NOCHDIR, nil) else { return nil }
-        defer { fts_close(fts) }
-
+        var st = stat()
+        guard lstat(path, &st) == 0 else { return nil }
         var tally = Tally()
         var visited = 0
-        while let entry = fts_read(fts) {
-            visited += 1
-            if visited % 2048 == 0, cancelled.isSet || Date() > deadline { return nil }
-            let info = Int32(entry.pointee.fts_info)
-            guard let stat = entry.pointee.fts_statp?.pointee else { continue }
-            switch info {
-            case FTS_F:
-                tally.add(file(entry.pointee.fts_accpath, stat: stat))
-            case FTS_D, FTS_SL, FTS_SLNONE, FTS_DEFAULT:
-                tally.add(FileSize(stat: stat))
-            default:
-                continue
+        if (st.st_mode & S_IFMT) != S_IFDIR {
+            if (st.st_mode & S_IFMT) == S_IFREG {
+                tally.add(file(path, stat: st))
+            } else {
+                tally.add(FileSize(stat: st))
             }
+            return tally.sum
+        }
+        tally.add(FileSize(stat: st))
+        var buffer = [UInt64](repeating: 0, count: bulkBufferWords)
+        guard walkDirectory(
+            path,
+            rootDevice: UInt64(bitPattern: Int64(st.st_dev)),
+            deadline: deadline,
+            cancelled: cancelled,
+            visited: &visited,
+            tally: &tally,
+            buffer: &buffer
+        ) else {
+            return nil
         }
         return tally.sum
+    }
+
+    private static let bulkBufferWords = 32 * 1024
+    private static let attrBitMapCount = UInt16(ATTR_BIT_MAP_COUNT)
+    private static let commonReturnedAttrs = UInt32(ATTR_CMN_RETURNED_ATTRS)
+    private static let commonName = UInt32(ATTR_CMN_NAME)
+    private static let commonDevID = UInt32(ATTR_CMN_DEVID)
+    private static let commonObjType = UInt32(ATTR_CMN_OBJTYPE)
+    private static let commonFlags = UInt32(ATTR_CMN_FLAGS)
+    private static let commonFileID = UInt32(ATTR_CMN_FILEID)
+    private static let commonError = UInt32(ATTR_CMN_ERROR)
+    private static let commonRequested: UInt32 = commonReturnedAttrs | commonDevID | commonObjType | commonFlags | commonFileID
+    private static let commonRequired: UInt32 = commonDevID | commonObjType | commonFileID
+    private static let bulkCommonRequested: UInt32 = commonReturnedAttrs | commonName | commonDevID | commonObjType | commonFlags | commonFileID | commonError
+    private static let fileLinkCount = UInt32(ATTR_FILE_LINKCOUNT)
+    private static let fileAllocSize = UInt32(ATTR_FILE_ALLOCSIZE)
+    private static let fileRequested: UInt32 = fileLinkCount | fileAllocSize
+    private static let dirMountStatus = UInt32(ATTR_DIR_MOUNTSTATUS)
+    private static let dirAllocSize = UInt32(ATTR_DIR_ALLOCSIZE)
+    private static let bulkDirRequested: UInt32 = dirMountStatus | dirAllocSize
+    private static let privateSize = UInt32(ATTR_CMNEXT_PRIVATESIZE)
+    private static let cloneID = UInt32(ATTR_CMNEXT_CLONEID)
+    private static let extFlags = UInt32(ATTR_CMNEXT_EXT_FLAGS)
+    private static let cloneRefCount = UInt32(ATTR_CMNEXT_CLONE_REFCNT)
+    private static let options = UInt32(FSOPT_NOFOLLOW | FSOPT_REPORT_FULLSIZE | FSOPT_ATTR_CMN_EXTENDED)
+    private static let bulkOptions = UInt64(FSOPT_ATTR_CMN_EXTENDED)
+    private static let regularFile: UInt32 = 1
+    private static let directoryType: UInt32 = 2
+    private static let compressed = UInt32(UF_COMPRESSED)
+    private static let mayShareBlocks = UInt64(EF_MAY_SHARE_BLOCKS)
+    private static let dirMountPoint = UInt32(DIR_MNTSTATUS_MNTPOINT)
+
+    private static func walkDirectory(
+        _ dir: String,
+        rootDevice: UInt64,
+        deadline: Date,
+        cancelled: CancelFlag,
+        visited: inout Int,
+        tally: inout Tally,
+        buffer: inout [UInt64]
+    ) -> Bool {
+        var stack: [String] = [dir]
+        while let current = stack.popLast() {
+            visited += 1
+            if visited % 2048 == 0, cancelled.isSet || Date() > deadline { return false }
+            if let subdirs = readDirectoryBulk(
+                current,
+                deadline: deadline,
+                cancelled: cancelled,
+                visited: &visited,
+                tally: &tally,
+                buffer: &buffer
+            ) {
+                stack.append(contentsOf: subdirs)
+            } else if cancelled.isSet || Date() > deadline {
+                return false
+            } else {
+                guard walkDirectoryFallback(
+                    current,
+                    deadline: deadline,
+                    cancelled: cancelled,
+                    visited: &visited,
+                    tally: &tally,
+                    subdirs: &stack
+                ) else {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+
+    private static func readDirectoryBulk(
+        _ dir: String,
+        deadline: Date,
+        cancelled: CancelFlag,
+        visited: inout Int,
+        tally: inout Tally,
+        buffer: inout [UInt64]
+    ) -> [String]? {
+        let fd = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+
+        var request = attrlist()
+        request.bitmapcount = attrBitMapCount
+        request.commonattr = bulkCommonRequested
+        request.dirattr = bulkDirRequested
+        request.fileattr = fileRequested
+        request.forkattr = extFlags
+
+        let byteCount = buffer.count * MemoryLayout<UInt64>.stride
+        var subdirs: [String] = []
+        let prefix = dir == "/" ? "/" : dir + "/"
+
+        while true {
+            if cancelled.isSet || Date() > deadline { return nil }
+            let count = buffer.withUnsafeMutableBytes { raw in
+                getattrlistbulk(fd, &request, raw.baseAddress, byteCount, bulkOptions)
+            }
+            if count < 0 {
+                if errno == EINTR { continue }
+                return nil
+            }
+            if count == 0 { break }
+
+            let ok = buffer.withUnsafeBytes { raw -> Bool in
+                func u32(_ offset: Int) -> UInt32 { raw.loadUnaligned(fromByteOffset: offset, as: UInt32.self) }
+                func u64(_ offset: Int) -> UInt64 { raw.loadUnaligned(fromByteOffset: offset, as: UInt64.self) }
+                var pos = 0
+                for _ in 0 ..< Int(count) {
+                    visited += 1
+                    if visited % 2048 == 0, cancelled.isSet || Date() > deadline { return false }
+                    guard pos + 4 <= byteCount else { return false }
+                    let entryLen = Int(u32(pos))
+                    guard entryLen >= 24, pos + entryLen <= byteCount else { return false }
+                    let end = pos + entryLen
+
+                    let common = u32(pos + 4)
+                    let dirAttr = u32(pos + 12)
+                    let fileAttr = u32(pos + 16)
+                    let forkAttr = u32(pos + 20)
+                    var cursor = pos + 24
+
+                    var entryError: UInt32 = 0
+                    if common & commonError != 0 {
+                        guard cursor + 4 <= end else { return false }
+                        entryError = u32(cursor)
+                        cursor += 4
+                    }
+                    guard common & commonName != 0, cursor + 8 <= end else {
+                        pos = end
+                        continue
+                    }
+                    let nameOffset = Int(Int32(bitPattern: u32(cursor)))
+                    let nameLen = Int(u32(cursor + 4))
+                    let nameStart = cursor + nameOffset
+                    cursor += 8
+                    guard nameStart >= pos, nameLen > 0, nameStart + nameLen <= end else {
+                        pos = end
+                        continue
+                    }
+                    let rawName = raw[nameStart ..< (nameStart + nameLen)]
+                    let trimmed = rawName.last == 0 ? rawName.dropLast() : rawName
+                    let name = String(decoding: trimmed, as: UTF8.self)
+                    if name.isEmpty || name == "." || name == ".." {
+                        pos = end
+                        continue
+                    }
+                    let fullPath = prefix + name
+
+                    if entryError != 0 {
+                        if entryError != UInt32(ENOENT) {
+                            addFallbackEntry(fullPath, tally: &tally, subdirs: &subdirs)
+                        }
+                        pos = end
+                        continue
+                    }
+
+                    guard common & commonDevID != 0, cursor + 4 <= end else {
+                        addFallbackEntry(fullPath, tally: &tally, subdirs: &subdirs)
+                        pos = end
+                        continue
+                    }
+                    let dev = UInt64(bitPattern: Int64(Int32(bitPattern: u32(cursor))))
+                    cursor += 4
+
+                    guard common & commonObjType != 0, cursor + 4 <= end else {
+                        addFallbackEntry(fullPath, tally: &tally, subdirs: &subdirs)
+                        pos = end
+                        continue
+                    }
+                    let objType = u32(cursor)
+                    cursor += 4
+
+                    var flags: UInt32 = 0
+                    if common & commonFlags != 0 {
+                        guard cursor + 4 <= end else { return false }
+                        flags = u32(cursor)
+                        cursor += 4
+                    }
+
+                    guard common & commonFileID != 0, cursor + 8 <= end else {
+                        addFallbackEntry(fullPath, tally: &tally, subdirs: &subdirs)
+                        pos = end
+                        continue
+                    }
+                    let fileID = u64(cursor)
+                    cursor += 8
+
+                    var mountStatus: UInt32 = 0
+                    var dirBytes: Int64 = 0
+                    if objType == directoryType {
+                        if dirAttr & dirMountStatus != 0 {
+                            guard cursor + 4 <= end else { return false }
+                            mountStatus = u32(cursor)
+                            cursor += 4
+                        }
+                        if dirAttr & dirAllocSize != 0 {
+                            guard cursor + 8 <= end else { return false }
+                            dirBytes = Int64(bitPattern: u64(cursor))
+                            cursor += 8
+                        }
+                        if mountStatus & dirMountPoint != 0 {
+                            addFallbackEntry(fullPath, tally: &tally, subdirs: &subdirs)
+                        } else {
+                            tally.add(FileSize(bytes: max(dirBytes, 0), device: dev, inode: fileID, links: 1))
+                            subdirs.append(fullPath)
+                        }
+                        pos = end
+                        continue
+                    }
+
+                    var links: UInt32 = 1
+                    var allocBytes: Int64 = 0
+                    if fileAttr & fileLinkCount != 0 {
+                        guard cursor + 4 <= end else { return false }
+                        links = max(u32(cursor), 1)
+                        cursor += 4
+                    }
+                    if fileAttr & fileAllocSize != 0 {
+                        guard cursor + 8 <= end else { return false }
+                        allocBytes = max(Int64(bitPattern: u64(cursor)), 0)
+                        cursor += 8
+                    }
+
+                    var extendedFlags: UInt64 = 0
+                    if forkAttr & extFlags != 0 {
+                        guard cursor + 8 <= end else { return false }
+                        extendedFlags = u64(cursor)
+                        cursor += 8
+                    }
+
+                    if objType == regularFile, flags & compressed == 0, extendedFlags & mayShareBlocks != 0 {
+                        var st = stat()
+                        if lstat(fullPath, &st) == 0 {
+                            tally.add(file(fullPath, stat: st))
+                        } else {
+                            tally.add(FileSize(bytes: allocBytes, device: dev, inode: fileID, links: links))
+                        }
+                    } else if fileAttr & fileAllocSize != 0 {
+                        tally.add(FileSize(bytes: allocBytes, device: dev, inode: fileID, links: links))
+                    } else {
+                        addFallbackEntry(fullPath, tally: &tally, subdirs: &subdirs)
+                    }
+                    pos = end
+                }
+                return true
+            }
+            guard ok else { return nil }
+        }
+        return subdirs
+    }
+
+    private static func addFallbackEntry(_ path: String, tally: inout Tally, subdirs: inout [String]) {
+        var st = stat()
+        guard lstat(path, &st) == 0 else { return }
+        switch st.st_mode & S_IFMT {
+        case S_IFDIR:
+            tally.add(FileSize(stat: st))
+            subdirs.append(path)
+        case S_IFREG:
+            tally.add(file(path, stat: st))
+        default:
+            tally.add(FileSize(stat: st))
+        }
+    }
+
+    private static func walkDirectoryFallback(
+        _ dir: String,
+        deadline: Date,
+        cancelled: CancelFlag,
+        visited: inout Int,
+        tally: inout Tally,
+        subdirs: inout [String]
+    ) -> Bool {
+        guard let handle = opendir(dir) else { return true }
+        defer { closedir(handle) }
+        let prefix = dir == "/" ? "/" : dir + "/"
+        while let entry = readdir(handle) {
+            visited += 1
+            if visited % 2048 == 0, cancelled.isSet || Date() > deadline { return false }
+            let length = Int(entry.pointee.d_namlen)
+            let name = withUnsafeBytes(of: entry.pointee.d_name) { String(decoding: $0.prefix(length), as: UTF8.self) }
+            if name == "." || name == ".." { continue }
+            addFallbackEntry(prefix + name, tally: &tally, subdirs: &subdirs)
+        }
+        return true
     }
 
     struct FileSize {
@@ -36,6 +327,13 @@ enum DiskUsage {
         var family: Family?
         var clones: UInt32 = 0
         var shared: Int64 = 0
+
+        init(bytes: Int64, device: UInt64, inode: UInt64, links: UInt32) {
+            self.bytes = bytes
+            self.device = device
+            self.inode = inode
+            self.links = links
+        }
 
         init(stat: stat) {
             bytes = Int64(stat.st_blocks) * 512
@@ -75,19 +373,7 @@ enum DiskUsage {
         }
     }
 
-    private static let attrBitMapCount: UInt16 = 5
-    private static let commonRequested: UInt32 = 0x8000_0000 | 0x0000_0002
-        | 0x0000_0008 | 0x0004_0000 | 0x0200_0000
-    private static let commonRequired: UInt32 = 0x0000_0002 | 0x0000_0008 | 0x0200_0000
-    private static let fileRequested: UInt32 = 0x0000_0001 | 0x0000_0004
-    private static let privateSize: UInt32 = 0x0000_0008
-    private static let cloneID: UInt32 = 0x0000_0100
-    private static let cloneRefCount: UInt32 = 0x0000_1000
-    private static let options = UInt32(0x0000_0001 | 0x0000_0008 | 0x0000_0020)
-    private static let regularFile: UInt32 = 1
-    private static let compressed: UInt32 = 0x20
-
-    static func file(_ path: UnsafeMutablePointer<CChar>, stat: stat) -> FileSize {
+    static func file(_ path: String, stat: stat) -> FileSize {
         var size = FileSize(stat: stat)
         var request = attrlist()
         request.bitmapcount = attrBitMapCount
@@ -107,7 +393,7 @@ enum DiskUsage {
             guard common & commonRequired == commonRequired, file & fileRequested == fileRequested else { return size }
             let values = 24
             let objectType = u32(values + 4)
-            let flags = common & 0x0004_0000 != 0 ? u32(values + 8) : 0
+            let flags = common & commonFlags != 0 ? u32(values + 8) : 0
             let fileID = u64(values + 12)
             let links = u32(values + 20)
             let allocated = Int64(bitPattern: u64(values + 24))

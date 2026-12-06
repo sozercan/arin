@@ -201,6 +201,6 @@ public enum GitSafety {
     }
 
     static func git(_ dir: String, _ args: [String], literal: Bool = false) async -> ShellResult {
-        await Shell.run("git", ["-C", dir] + args, environment: literal ? ["GIT_LITERAL_PATHSPECS": "1"] : [:], timeout: 30)
+        await Shell.run("git", ["--no-optional-locks", "-C", dir] + args, environment: literal ? ["GIT_LITERAL_PATHSPECS": "1"] : [:], timeout: 30)
     }
 }

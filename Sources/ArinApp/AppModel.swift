@@ -640,6 +640,14 @@ final class AppModel {
         return (scans[scans.count - 2].date, History.growth(from: scans[scans.count - 2], to: scans[scans.count - 1]))
     }
 
+    var growthAnomalies: [GrowthAnomaly] {
+        History.anomalies(in: scanRecords)
+    }
+
+    var spaceForecast: SpaceForecast? {
+        History.forecast(from: scanRecords)
+    }
+
     func putBack(_ item: TrashedPath) {
         do {
             try item.putBack()

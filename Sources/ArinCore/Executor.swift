@@ -92,6 +92,12 @@ public struct Executor: Sendable {
             progress?(.finished(result))
         }
 
+        let cleanedPaths = zip(candidates, results).flatMap { candidate, result in
+            result.status == .cleaned || result.status == .partial ? candidate.paths : []
+        }
+        if !cleanedPaths.isEmpty {
+            SizeCache.shared.invalidate(cleanedPaths)
+        }
         let after = Disk.status(path: guardrails.home).freeBytes
         let cleaned = results.filter { $0.status == .cleaned || $0.status == .partial }
         let estimated = cleaned.reduce(0) { $0 + $1.estimatedBytes }

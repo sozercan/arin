@@ -31,6 +31,24 @@ struct HistoryView: View {
 
             if model.scanRecords.count >= 2 {
                 Section("Free space at each scan") {
+                    if let forecast = model.spaceForecast {
+                        HStack {
+                            Text(forecast.message)
+                                .foregroundStyle(forecast.daysUntilFull != nil ? .orange : .secondary)
+                            Spacer()
+                            if let perDay = forecast.changePerDayBytes, abs(perDay) >= 100_000_000 {
+                                Text("\(perDay > 0 ? "+" : "-")\(abs(perDay).formattedBytes)/day")
+                                    .font(.caption)
+                                    .monospacedDigit()
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    ForEach(model.growthAnomalies, id: \.message) { anomaly in
+                        Label(anomaly.message, systemImage: "exclamationmark.triangle")
+                            .font(.callout)
+                            .foregroundStyle(.orange)
+                    }
                     FreeSpaceChart(scans: Array(model.scanRecords.suffix(60)))
                         .frame(height: 160)
                         .padding(.vertical, 6)
