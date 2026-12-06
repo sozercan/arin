@@ -211,6 +211,41 @@ import Testing
         cache.invalidate(["\(box.root)/a"])
         #expect(cache.lookup(dirA) == nil)
         #expect(cache.lookup(dirB) == 2000)
+
+        let outside = "/private/tmp/arin-outside-\(UUID().uuidString)"
+        cache.store(outside, bytes: 9999)
+        #expect(cache.lookup(outside) == nil)
+    }
+
+    @Test func githubRepoSlugParsesSSHAndHTTPS() {
+        #expect(WorktreeRule.githubRepoSlug(from: "git@github.com:Sozercan/Arin.git") == "sozercan/arin")
+        #expect(WorktreeRule.githubRepoSlug(from: "https://github.com/sozercan/arin.git") == "sozercan/arin")
+        #expect(WorktreeRule.githubRepoSlug(from: "https://github.com/sozercan/arin/") == "sozercan/arin")
+        #expect(WorktreeRule.githubRepoSlug(from: "https://gitlab.com/sozercan/arin.git") == nil)
+    }
+
+    @Test func baselineRejectsWeekOldScanForDailyAnomaly() {
+        let day: TimeInterval = 86400
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let gb: Int64 = 1_000_000_000
+        let oldReport = ScanReport(
+            startedAt: now.addingTimeInterval(-7 * day),
+            finishedAt: now.addingTimeInterval(-7 * day),
+            disk: DiskStatus(totalBytes: 500 * gb, freeBytes: 200 * gb, availableForImportantUsage: 200 * gb),
+            candidates: [],
+            insights: [],
+            ruleErrors: [:]
+        )
+        let newReport = ScanReport(
+            startedAt: now,
+            finishedAt: now,
+            disk: DiskStatus(totalBytes: 500 * gb, freeBytes: 150 * gb, availableForImportantUsage: 150 * gb),
+            candidates: [],
+            insights: [],
+            ruleErrors: [:]
+        )
+        let scans = [ScanRecord(oldReport), ScanRecord(newReport)]
+        #expect(History.anomalies(in: scans).isEmpty)
     }
 
     @Test func parallelTreeRemoverClearsManySubdirectories() async throws {

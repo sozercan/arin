@@ -194,7 +194,13 @@ public enum Catalog {
                 ".claude/session-env/*",
                 ".cache/claude/staging/*",
             ],
-            minIdleSeconds: 7 * 86400
+            minIdleSeconds: 7 * 86400,
+            perPath: true,
+            titleForPath: { path in
+                let parent = ((path as NSString).deletingLastPathComponent as NSString).lastPathComponent
+                let name = (path as NSString).lastPathComponent
+                return "Claude scratch (\(parent)): \(name)"
+            }
         ),
         KnownPathRule(
             id: "codex.runtime-installs",

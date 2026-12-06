@@ -246,23 +246,41 @@ struct WorktreeRule: Rule {
     static func mergedPRs(_ repo: String, cacheURL: URL = MergedPRCache.defaultURL, now: Date = Date()) async -> [String: [(oid: String, number: Int)]] {
         guard Shell.which("gh") != nil else { return [:] }
         let remote = await Shell.run("git", ["--no-optional-locks", "-C", repo, "remote", "get-url", "origin"], timeout: 10)
-        guard remote.ok, remote.stdout.contains("github.com") else { return [:] }
-        let repoKey = Guardrails.canonical(repo)
-        if let cached = MergedPRCache.load(from: cacheURL).fresh(for: repoKey, now: now) {
+        guard remote.ok,
+              let remoteURL = remote.lines.first?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let ghRepo = githubRepoSlug(from: remoteURL)
+        else { return [:] }
+        if let cached = MergedPRCache.load(from: cacheURL).fresh(for: ghRepo, now: now) {
             return prMap(cached)
         }
         let result = await Shell.run(
             "gh",
-            ["pr", "list", "--state", "merged", "--limit", "1000", "--json", "number,headRefName,headRefOid"],
+            ["pr", "list", "--repo", ghRepo, "--state", "merged", "--limit", "1000", "--json", "number,headRefName,headRefOid"],
             cwd: repo,
             timeout: 90
         )
         guard result.ok, let prs = try? JSONDecoder().decode([PR].self, from: Data(result.stdout.utf8)) else {
-            MergedPRCache.record(repoKey: repoKey, prs: nil, failed: true, at: cacheURL, now: now)
+            MergedPRCache.record(repoKey: ghRepo, prs: nil, failed: true, at: cacheURL, now: now)
             return [:]
         }
-        MergedPRCache.record(repoKey: repoKey, prs: prs, failed: false, at: cacheURL, now: now)
+        MergedPRCache.record(repoKey: ghRepo, prs: prs, failed: false, at: cacheURL, now: now)
         return prMap(prs)
+    }
+
+    static func githubRepoSlug(from remoteURL: String) -> String? {
+        let trimmed = remoteURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        var path: String?
+        if let range = trimmed.range(of: "github.com:") {
+            path = String(trimmed[range.upperBound...])
+        } else if let url = URL(string: trimmed), let host = url.host?.lowercased(), host == "github.com" {
+            path = String(url.path.dropFirst(url.path.hasPrefix("/") ? 1 : 0))
+        }
+        guard var slug = path else { return nil }
+        if slug.hasSuffix("/") { slug.removeLast() }
+        if slug.hasSuffix(".git") { slug.removeLast(4) }
+        let parts = slug.split(separator: "/")
+        guard parts.count == 2, !parts[0].isEmpty, !parts[1].isEmpty else { return nil }
+        return "\(parts[0].lowercased())/\(parts[1].lowercased())"
     }
 
     private static func prMap(_ prs: [PR]) -> [String: [(oid: String, number: Int)]] {

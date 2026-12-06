@@ -13,6 +13,7 @@ final class SizeCache: @unchecked Sendable {
     private let url: URL
     private let lock = NSLock()
     private var entries: [String: Int64] = [:]
+    private var watchedRoots: [String] = []
     private var eventID: UInt64 = 0
     private var dirty = false
     private var initialized = false
@@ -22,22 +23,25 @@ final class SizeCache: @unchecked Sendable {
     }
 
     func prepare(roots: [String]) {
+        let canonicalRoots = Array(Set(roots.map { Guardrails.canonical($0) }))
         let nowID = FSEventsGetCurrentEventId()
         let saved = loadFromDisk()
         guard let saved, saved.eventID > 0, saved.eventID <= nowID else {
             lock.withLock {
                 entries = [:]
+                watchedRoots = canonicalRoots
                 eventID = nowID
                 initialized = true
-                dirty = false
+                dirty = nowID > 0
             }
             return
         }
-        guard let changes = FSEventsJournal.changes(under: roots, since: saved.eventID, until: nowID, timeout: 2.0),
+        guard let changes = FSEventsJournal.changes(under: canonicalRoots, since: saved.eventID, until: nowID, timeout: 2.0),
               !changes.lost
         else {
             lock.withLock {
                 entries = [:]
+                watchedRoots = canonicalRoots
                 eventID = nowID
                 initialized = true
                 dirty = true
@@ -47,22 +51,24 @@ final class SizeCache: @unchecked Sendable {
         let invalidated = changes.paths + changes.rescanDirs
         var kept: [String: Int64] = [:]
         for (path, bytes) in saved.sizes {
+            guard Self.isCovered(path, by: canonicalRoots) else { continue }
             if !Self.isAffected(path, by: invalidated) {
                 kept[path] = bytes
             }
         }
         lock.withLock {
             entries = kept
+            watchedRoots = canonicalRoots
             eventID = nowID
             initialized = true
-            dirty = kept.count != saved.sizes.count
+            dirty = kept.count != saved.sizes.count || nowID != saved.eventID
         }
     }
 
     func lookup(_ path: String) -> Int64? {
         let key = Guardrails.canonical(path)
         return lock.withLock {
-            guard initialized else { return nil }
+            guard initialized, Self.isCovered(key, by: watchedRoots) else { return nil }
             return entries[key]
         }
     }
@@ -70,7 +76,7 @@ final class SizeCache: @unchecked Sendable {
     func store(_ path: String, bytes: Int64) {
         let key = Guardrails.canonical(path)
         lock.withLock {
-            guard initialized else { return }
+            guard initialized, Self.isCovered(key, by: watchedRoots) else { return }
             if entries[key] != bytes {
                 entries[key] = bytes
                 dirty = true
@@ -106,6 +112,12 @@ final class SizeCache: @unchecked Sendable {
             if let data = try? ArinStore.encoder.encode(snapshot) {
                 try? ArinStore.write(data, to: url)
             }
+        }
+    }
+
+    static func isCovered(_ path: String, by roots: [String]) -> Bool {
+        roots.contains { root in
+            path == root || path.hasPrefix(root == "/" ? "/" : root + "/")
         }
     }
 

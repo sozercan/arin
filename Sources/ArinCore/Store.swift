@@ -412,10 +412,19 @@ public struct History: Sendable {
         .sorted { $0.bytes > $1.bytes }
     }
 
-    public static func baseline(in scans: [ScanRecord], before current: ScanRecord, window: TimeInterval) -> ScanRecord? {
+    public static func baseline(
+        in scans: [ScanRecord],
+        before current: ScanRecord,
+        window: TimeInterval,
+        maxAge: TimeInterval? = nil
+    ) -> ScanRecord? {
         let minAge = window * 5.0 / 6.0
+        let upper = maxAge ?? (window * 2.0)
         return scans
-            .filter { current.date.timeIntervalSince($0.date) >= minAge }
+            .filter {
+                let age = current.date.timeIntervalSince($0.date)
+                return age >= minAge && age <= upper
+            }
             .min { abs(current.date.timeIntervalSince($0.date) - window) < abs(current.date.timeIntervalSince($1.date) - window) }
     }
 

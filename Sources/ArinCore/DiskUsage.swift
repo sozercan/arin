@@ -74,6 +74,7 @@ enum DiskUsage {
         while let current = stack.popLast() {
             visited += 1
             if visited % 2048 == 0, cancelled.isSet || Date() > deadline { return false }
+            let checkpoint = tally
             if let subdirs = readDirectoryBulk(
                 current,
                 deadline: deadline,
@@ -86,6 +87,7 @@ enum DiskUsage {
             } else if cancelled.isSet || Date() > deadline {
                 return false
             } else {
+                tally = checkpoint
                 guard walkDirectoryFallback(
                     current,
                     deadline: deadline,
