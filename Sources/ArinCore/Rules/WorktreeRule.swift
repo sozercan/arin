@@ -270,10 +270,16 @@ struct WorktreeRule: Rule {
     static func githubRepoSlug(from remoteURL: String) -> String? {
         let trimmed = remoteURL.trimmingCharacters(in: .whitespacesAndNewlines)
         var path: String?
-        if let range = trimmed.range(of: "github.com:") {
-            path = String(trimmed[range.upperBound...])
-        } else if let url = URL(string: trimmed), let host = url.host?.lowercased(), host == "github.com" {
-            path = String(url.path.dropFirst(url.path.hasPrefix("/") ? 1 : 0))
+        if trimmed.contains("://") {
+            if let url = URL(string: trimmed), let host = url.host?.lowercased(), host == "github.com" {
+                path = String(url.path.dropFirst(url.path.hasPrefix("/") ? 1 : 0))
+            }
+        } else if let colon = trimmed.firstIndex(of: ":") {
+            let authority = String(trimmed[..<colon])
+            let host = authority.split(separator: "@").last.map { String($0).lowercased() } ?? ""
+            if host == "github.com" {
+                path = String(trimmed[trimmed.index(after: colon)...])
+            }
         }
         guard var slug = path else { return nil }
         if slug.hasSuffix("/") { slug.removeLast() }

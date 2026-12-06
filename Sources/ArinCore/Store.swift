@@ -429,7 +429,7 @@ public struct History: Sendable {
     }
 
     public static func anomalies(in scans: [ScanRecord]) -> [GrowthAnomaly] {
-        let sorted = scans.sorted { $0.date < $1.date }
+        let sorted = scans.filter { $0.totalBytes > 0 }.sorted { $0.date < $1.date }
         guard let current = sorted.last,
               let day = baseline(in: sorted, before: current, window: 86400)
         else { return [] }
@@ -473,7 +473,7 @@ public struct History: Sendable {
     }
 
     public static func forecast(from scans: [ScanRecord]) -> SpaceForecast? {
-        let sorted = scans.sorted { $0.date < $1.date }
+        let sorted = scans.filter { $0.totalBytes > 0 }.sorted { $0.date < $1.date }
         guard let current = sorted.last else { return nil }
         let daySeconds = 86400.0
         let cutoff = current.date.addingTimeInterval(-14 * daySeconds)

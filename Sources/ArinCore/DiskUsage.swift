@@ -2,7 +2,16 @@ import Darwin
 import Foundation
 
 enum DiskUsage {
+    struct Measurement {
+        var bytes: Int64
+        var hasExternalSharedData: Bool
+    }
+
     static func measure(_ path: String, deadline: Date, cancelled: CancelFlag) -> Int64? {
+        measureDetailed(path, deadline: deadline, cancelled: cancelled)?.bytes
+    }
+
+    static func measureDetailed(_ path: String, deadline: Date, cancelled: CancelFlag) -> Measurement? {
         var st = stat()
         guard lstat(path, &st) == 0 else { return nil }
         var tally = Tally()
@@ -13,7 +22,7 @@ enum DiskUsage {
             } else {
                 tally.add(FileSize(stat: st))
             }
-            return tally.sum
+            return Measurement(bytes: tally.sum, hasExternalSharedData: tally.hasExternalSharedData)
         }
         tally.add(FileSize(stat: st))
         var buffer = [UInt64](repeating: 0, count: bulkBufferWords)
@@ -28,7 +37,7 @@ enum DiskUsage {
         ) else {
             return nil
         }
-        return tally.sum
+        return Measurement(bytes: tally.sum, hasExternalSharedData: tally.hasExternalSharedData)
     }
 
     private static let bulkBufferWords = 32 * 1024
@@ -74,20 +83,18 @@ enum DiskUsage {
         while let current = stack.popLast() {
             visited += 1
             if visited % 2048 == 0, cancelled.isSet || Date() > deadline { return false }
-            let checkpoint = tally
-            if let subdirs = readDirectoryBulk(
+            if let result = readDirectoryBulk(
                 current,
                 deadline: deadline,
                 cancelled: cancelled,
                 visited: &visited,
-                tally: &tally,
                 buffer: &buffer
             ) {
-                stack.append(contentsOf: subdirs)
+                for entry in result.files { tally.add(entry) }
+                stack.append(contentsOf: result.subdirs)
             } else if cancelled.isSet || Date() > deadline {
                 return false
             } else {
-                tally = checkpoint
                 guard walkDirectoryFallback(
                     current,
                     deadline: deadline,
@@ -108,9 +115,8 @@ enum DiskUsage {
         deadline: Date,
         cancelled: CancelFlag,
         visited: inout Int,
-        tally: inout Tally,
         buffer: inout [UInt64]
-    ) -> [String]? {
+    ) -> (files: [FileSize], subdirs: [String])? {
         let fd = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { return nil }
         defer { close(fd) }
@@ -123,6 +129,7 @@ enum DiskUsage {
         request.forkattr = extFlags
 
         let byteCount = buffer.count * MemoryLayout<UInt64>.stride
+        var files: [FileSize] = []
         var subdirs: [String] = []
         let prefix = dir == "/" ? "/" : dir + "/"
 
@@ -184,14 +191,14 @@ enum DiskUsage {
 
                     if entryError != 0 {
                         if entryError != UInt32(ENOENT) {
-                            addFallbackEntry(fullPath, tally: &tally, subdirs: &subdirs)
+                            addFallbackEntry(fullPath, files: &files, subdirs: &subdirs)
                         }
                         pos = end
                         continue
                     }
 
                     guard common & commonDevID != 0, cursor + 4 <= end else {
-                        addFallbackEntry(fullPath, tally: &tally, subdirs: &subdirs)
+                        addFallbackEntry(fullPath, files: &files, subdirs: &subdirs)
                         pos = end
                         continue
                     }
@@ -199,7 +206,7 @@ enum DiskUsage {
                     cursor += 4
 
                     guard common & commonObjType != 0, cursor + 4 <= end else {
-                        addFallbackEntry(fullPath, tally: &tally, subdirs: &subdirs)
+                        addFallbackEntry(fullPath, files: &files, subdirs: &subdirs)
                         pos = end
                         continue
                     }
@@ -214,7 +221,7 @@ enum DiskUsage {
                     }
 
                     guard common & commonFileID != 0, cursor + 8 <= end else {
-                        addFallbackEntry(fullPath, tally: &tally, subdirs: &subdirs)
+                        addFallbackEntry(fullPath, files: &files, subdirs: &subdirs)
                         pos = end
                         continue
                     }
@@ -235,9 +242,9 @@ enum DiskUsage {
                             cursor += 8
                         }
                         if mountStatus & dirMountPoint != 0 {
-                            addFallbackEntry(fullPath, tally: &tally, subdirs: &subdirs)
+                            addFallbackEntry(fullPath, files: &files, subdirs: &subdirs)
                         } else {
-                            tally.add(FileSize(bytes: max(dirBytes, 0), device: dev, inode: fileID, links: 1))
+                            files.append(FileSize(bytes: max(dirBytes, 0), device: dev, inode: fileID, links: 1))
                             subdirs.append(fullPath)
                         }
                         pos = end
@@ -267,14 +274,14 @@ enum DiskUsage {
                     if objType == regularFile, flags & compressed == 0, extendedFlags & mayShareBlocks != 0 {
                         var st = stat()
                         if lstat(fullPath, &st) == 0 {
-                            tally.add(file(fullPath, stat: st))
+                            files.append(file(fullPath, stat: st))
                         } else {
-                            tally.add(FileSize(bytes: allocBytes, device: dev, inode: fileID, links: links))
+                            files.append(FileSize(bytes: allocBytes, device: dev, inode: fileID, links: links))
                         }
                     } else if fileAttr & fileAllocSize != 0 {
-                        tally.add(FileSize(bytes: allocBytes, device: dev, inode: fileID, links: links))
+                        files.append(FileSize(bytes: allocBytes, device: dev, inode: fileID, links: links))
                     } else {
-                        addFallbackEntry(fullPath, tally: &tally, subdirs: &subdirs)
+                        addFallbackEntry(fullPath, files: &files, subdirs: &subdirs)
                     }
                     pos = end
                 }
@@ -282,7 +289,21 @@ enum DiskUsage {
             }
             guard ok else { return nil }
         }
-        return subdirs
+        return (files, subdirs)
+    }
+
+    private static func addFallbackEntry(_ path: String, files: inout [FileSize], subdirs: inout [String]) {
+        var st = stat()
+        guard lstat(path, &st) == 0 else { return }
+        switch st.st_mode & S_IFMT {
+        case S_IFDIR:
+            files.append(FileSize(stat: st))
+            subdirs.append(path)
+        case S_IFREG:
+            files.append(file(path, stat: st))
+        default:
+            files.append(FileSize(stat: st))
+        }
     }
 
     private static func addFallbackEntry(_ path: String, tally: inout Tally, subdirs: inout [String]) {
@@ -352,15 +373,17 @@ enum DiskUsage {
 
     struct Tally {
         var total: Int64 = 0
-        var linked: [[UInt64]: UInt32] = [:]
+        var linked: [[UInt64]: (found: UInt32, expected: UInt32)] = [:]
         var families: [Family: (found: UInt32, clones: UInt32, shared: Int64)] = [:]
 
         mutating func add(_ file: FileSize) {
             if file.links > 1 {
                 let key = [file.device, file.inode]
-                let found = (linked[key] ?? 0) + 1
-                linked[key] = found
-                guard found == file.links else { return }
+                var entry = linked[key] ?? (0, file.links)
+                entry.found += 1
+                entry.expected = max(entry.expected, file.links)
+                linked[key] = entry
+                guard entry.found == entry.expected else { return }
             }
             total += file.bytes
             guard let family = file.family, file.clones > 1, file.shared > 0 else { return }
@@ -372,6 +395,11 @@ enum DiskUsage {
 
         var sum: Int64 {
             total + families.values.reduce(0) { $0 + ($1.found >= $1.clones ? $1.shared : 0) }
+        }
+
+        var hasExternalSharedData: Bool {
+            linked.values.contains { $0.found < $0.expected }
+                || families.values.contains { $0.found < $0.clones }
         }
     }
 

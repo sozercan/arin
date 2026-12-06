@@ -99,9 +99,13 @@ public struct Scanner: Sendable {
 
     public func scan(progress: (@Sendable (ScanEvent) -> Void)? = nil) async -> ScanReport {
         let started = Date()
-        if options.home == NSHomeDirectory() {
+        let cacheEnabled = options.home == NSHomeDirectory()
+        if cacheEnabled {
             let roots = Array(Set([options.home, options.tmpDir, options.sharedTmpDir] + options.projectRoots))
             SizeCache.shared.prepare(roots: roots)
+        }
+        defer {
+            if cacheEnabled { SizeCache.shared.finishScan() }
         }
         let state = await SystemState.capture()
         let ctx = ScanContext(options: options, state: state, now: started)
@@ -157,9 +161,6 @@ public struct Scanner: Sendable {
             .applying(keep: keep)
             .filter { $0.bytes >= options.minimumBytes || Self.sizeUnknownRules.contains($0.ruleID) }
             .sorted { $0.bytes > $1.bytes }
-        if options.home == NSHomeDirectory() {
-            SizeCache.shared.persist()
-        }
         return ScanReport(
             startedAt: started,
             finishedAt: Date(),

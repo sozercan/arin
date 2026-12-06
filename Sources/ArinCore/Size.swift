@@ -19,14 +19,16 @@ public enum Size {
         let result = await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 DispatchQueue.global(qos: .utility).async {
-                    continuation.resume(returning: DiskUsage.measure(path, deadline: deadline, cancelled: flag))
+                    continuation.resume(returning: DiskUsage.measureDetailed(path, deadline: deadline, cancelled: flag))
                 }
             }
         } onCancel: {
             flag.set()
         }
-        if useCache, let result { SizeCache.shared.store(path, bytes: result) }
-        return result
+        if useCache, let result, !result.hasExternalSharedData {
+            SizeCache.shared.store(path, bytes: result.bytes)
+        }
+        return result?.bytes
     }
 
     public static func allocated(_ path: String, timeout: TimeInterval = 180, useCache: Bool = true) async -> Int64 {

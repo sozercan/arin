@@ -297,23 +297,26 @@ public enum CandidateSelection {
                 continue
             }
             let nestedInPicked = candidate.paths.allSatisfy { path in
-                Self.hasAncestor(of: path, in: pickedPaths)
+                pickedPaths.contains(path) || Self.hasAncestor(of: path, in: pickedPaths)
             }
             if nestedInPicked { continue }
-            var containsExisting = false
-            for existing in picked where !existing.paths.isEmpty {
-                if existing.paths.allSatisfy({ p in candidate.paths.contains { p != $0 && p.hasPrefix($0 + "/") } }) {
-                    containsExisting = true
+            var overlapsExisting = false
+            for p in candidate.paths {
+                if pickedPaths.contains(p) || Self.hasAncestor(of: p, in: pickedPaths) {
+                    overlapsExisting = true
                     break
                 }
             }
+            if !overlapsExisting {
+                let prefixes = candidate.paths.map { $0 == "/" ? "/" : $0 + "/" }
+                overlapsExisting = pickedPaths.contains { existing in
+                    prefixes.contains { existing.hasPrefix($0) }
+                }
+            }
+            if overlapsExisting { continue }
             picked.append(candidate)
             for p in candidate.paths { pickedPaths.insert(p) }
-            if containsExisting {
-                total = picked.dedupedBytes
-            } else {
-                total += candidate.bytes
-            }
+            total += candidate.bytes
         }
         if total > targetBytes {
             var indices = Array(picked.indices)
@@ -327,22 +330,10 @@ public enum CandidateSelection {
             }
             var dropped = Set<Int>()
             var currentTotal = total
-            let hasOverlap = picked.dedupedBytes != picked.reduce(0) { $0 + $1.bytes }
             for idx in indices where picked[idx].level != .quick {
-                if !hasOverlap {
-                    if currentTotal - picked[idx].bytes >= targetBytes {
-                        dropped.insert(idx)
-                        currentTotal -= picked[idx].bytes
-                    }
-                } else {
-                    var trial = dropped
-                    trial.insert(idx)
-                    let remaining = picked.enumerated().filter { !trial.contains($0.offset) }.map(\.element)
-                    let remainingTotal = remaining.dedupedBytes
-                    if remainingTotal >= targetBytes {
-                        dropped = trial
-                        currentTotal = remainingTotal
-                    }
+                if currentTotal - picked[idx].bytes >= targetBytes {
+                    dropped.insert(idx)
+                    currentTotal -= picked[idx].bytes
                 }
             }
             picked = picked.enumerated().filter { !dropped.contains($0.offset) }.map(\.element)

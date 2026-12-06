@@ -215,12 +215,16 @@ import Testing
         let outside = "/private/tmp/arin-outside-\(UUID().uuidString)"
         cache.store(outside, bytes: 9999)
         #expect(cache.lookup(outside) == nil)
+
+        cache.finishScan()
+        #expect(cache.lookup(dirB) == nil)
     }
 
     @Test func githubRepoSlugParsesSSHAndHTTPS() {
         #expect(WorktreeRule.githubRepoSlug(from: "git@github.com:Sozercan/Arin.git") == "sozercan/arin")
         #expect(WorktreeRule.githubRepoSlug(from: "https://github.com/sozercan/arin.git") == "sozercan/arin")
         #expect(WorktreeRule.githubRepoSlug(from: "https://github.com/sozercan/arin/") == "sozercan/arin")
+        #expect(WorktreeRule.githubRepoSlug(from: "git@notgithub.com:sozercan/arin.git") == nil)
         #expect(WorktreeRule.githubRepoSlug(from: "https://gitlab.com/sozercan/arin.git") == nil)
     }
 

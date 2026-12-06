@@ -16,7 +16,7 @@ final class SizeCache: @unchecked Sendable {
     private var watchedRoots: [String] = []
     private var eventID: UInt64 = 0
     private var dirty = false
-    private var initialized = false
+    private var activeScans = 0
 
     init(url: URL) {
         self.url = url
@@ -31,7 +31,7 @@ final class SizeCache: @unchecked Sendable {
                 entries = [:]
                 watchedRoots = canonicalRoots
                 eventID = nowID
-                initialized = true
+                activeScans += 1
                 dirty = nowID > 0
             }
             return
@@ -43,7 +43,7 @@ final class SizeCache: @unchecked Sendable {
                 entries = [:]
                 watchedRoots = canonicalRoots
                 eventID = nowID
-                initialized = true
+                activeScans += 1
                 dirty = true
             }
             return
@@ -60,15 +60,22 @@ final class SizeCache: @unchecked Sendable {
             entries = kept
             watchedRoots = canonicalRoots
             eventID = nowID
-            initialized = true
+            activeScans += 1
             dirty = kept.count != saved.sizes.count || nowID != saved.eventID
+        }
+    }
+
+    func finishScan() {
+        persist()
+        lock.withLock {
+            if activeScans > 0 { activeScans -= 1 }
         }
     }
 
     func lookup(_ path: String) -> Int64? {
         let key = Guardrails.canonical(path)
         return lock.withLock {
-            guard initialized, Self.isCovered(key, by: watchedRoots) else { return nil }
+            guard activeScans > 0, Self.isCovered(key, by: watchedRoots) else { return nil }
             return entries[key]
         }
     }
@@ -76,7 +83,7 @@ final class SizeCache: @unchecked Sendable {
     func store(_ path: String, bytes: Int64) {
         let key = Guardrails.canonical(path)
         lock.withLock {
-            guard initialized, Self.isCovered(key, by: watchedRoots) else { return }
+            guard activeScans > 0, Self.isCovered(key, by: watchedRoots) else { return }
             if entries[key] != bytes {
                 entries[key] = bytes
                 dirty = true
@@ -87,27 +94,38 @@ final class SizeCache: @unchecked Sendable {
     func invalidate(_ paths: [String]) {
         let normalized = paths.map { Guardrails.canonical($0) }
         guard !normalized.isEmpty else { return }
-        lock.withLock {
-            if !initialized, let saved = loadFromDisk() {
-                entries = saved.sizes
-                eventID = saved.eventID
-                initialized = true
+        let snapshot: State? = lock.withLock {
+            if activeScans > 0 {
+                let before = entries.count
+                entries = entries.filter { !Self.isAffected($0.key, by: normalized) }
+                if entries.count != before { dirty = true }
+                return nil
             }
-            guard initialized else { return }
-            let before = entries.count
-            entries = entries.filter { !Self.isAffected($0.key, by: normalized) }
-            if entries.count != before { dirty = true }
+            guard var saved = loadFromDisk() else { return nil }
+            let before = saved.sizes.count
+            saved.sizes = saved.sizes.filter { !Self.isAffected($0.key, by: normalized) }
+            guard saved.sizes.count != before else { return nil }
+            saved.updatedAt = Date()
+            return saved
         }
-        persist()
+        if let snapshot {
+            writeSnapshot(snapshot)
+        } else {
+            persist()
+        }
     }
 
     func persist() {
         let snapshot: State? = lock.withLock {
-            guard initialized, dirty else { return nil }
+            guard activeScans > 0, dirty else { return nil }
             dirty = false
             return State(eventID: eventID, sizes: entries, updatedAt: Date())
         }
         guard let snapshot else { return }
+        writeSnapshot(snapshot)
+    }
+
+    private func writeSnapshot(_ snapshot: State) {
         try? ArinStore.withLock(url) {
             if let data = try? ArinStore.encoder.encode(snapshot) {
                 try? ArinStore.write(data, to: url)
