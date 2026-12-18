@@ -181,6 +181,7 @@ struct CLIFailure: Error { var message: String }
         let repo = try box.mkdir("projects/app")
         try await git(repo, "init", "-q", "-b", "main")
         _ = try box.write("projects/app/.gitignore", "bin/\n")
+        _ = try box.write("projects/app/Makefile", "test:")
         _ = try box.write("projects/app/README", "hi")
         try await git(repo, "add", ".")
         try await git(repo, "commit", "-q", "-m", "init")

@@ -152,6 +152,30 @@ public struct AgentVerdict: Codable, Sendable, Hashable {
     }
 }
 
+public enum ReviewGroup: String, Codable, Sendable, CaseIterable {
+    case ciSimulators, mergedWorktrees, recentBuilds, signingClones, scratch
+
+    public var title: String {
+        switch self {
+        case .ciSimulators: "Duplicate CI simulators"
+        case .mergedWorktrees: "Merged worktrees"
+        case .recentBuilds: "Recent build output"
+        case .signingClones: "Idle signing clones"
+        case .scratch: "Unrecognized temp files"
+        }
+    }
+
+    public var warning: String {
+        switch self {
+        case .ciSimulators: "Deletes the devices and all their app data."
+        case .mergedWorktrees: "Check for active threads. Git keeps the branches."
+        case .recentBuilds: "You may need to rebuild or reinstall dependencies."
+        case .signingClones: "Shared blocks may limit the space recovered."
+        case .scratch: "These may contain work. Inspect each folder before selecting it."
+        }
+    }
+}
+
 public struct Candidate: Codable, Sendable, Identifiable, Hashable {
     public var id: String
     public var ruleID: String
@@ -169,6 +193,7 @@ public struct Candidate: Codable, Sendable, Identifiable, Hashable {
     public var minIdleSeconds: TimeInterval?
     public var agentVerdict: AgentVerdict?
     public var kept: Bool
+    public var reviewGroup: ReviewGroup?
 
     public init(
         ruleID: String,
@@ -184,7 +209,8 @@ public struct Candidate: Codable, Sendable, Identifiable, Hashable {
         lastModified: Date? = nil,
         blockers: [String] = [],
         blockingProcesses: [String] = [],
-        minIdleSeconds: TimeInterval? = nil
+        minIdleSeconds: TimeInterval? = nil,
+        reviewGroup: ReviewGroup? = nil
     ) {
         self.id = "\(ruleID):\(key ?? paths.first ?? title)"
         self.ruleID = ruleID
@@ -200,6 +226,7 @@ public struct Candidate: Codable, Sendable, Identifiable, Hashable {
         self.blockers = blockers
         self.blockingProcesses = blockingProcesses
         self.minIdleSeconds = minIdleSeconds
+        self.reviewGroup = reviewGroup
         self.agentVerdict = nil
         self.kept = false
     }
@@ -260,6 +287,16 @@ public extension Int64 {
 }
 
 public enum CandidateSelection {
+    public static func reviewGroups(in candidates: [Candidate]) -> [(group: ReviewGroup, items: [Candidate], bytes: Int64)] {
+        let eligible = candidates.filter {
+            $0.reviewGroup != nil && $0.isActionable && $0.effectiveRisk == .review && $0.blockers.isEmpty
+        }
+        return ReviewGroup.allCases.compactMap { group in
+            let items = eligible.filter { $0.reviewGroup == group }
+            return items.isEmpty ? nil : (group, items, items.dedupedBytes)
+        }.sorted { $0.2 > $1.2 }
+    }
+
     public static func pick(_ ids: [String], from candidates: [Candidate]) -> (picked: [Candidate], unmatched: [String]) {
         let known = Set(candidates.map(\.id))
         var unmatched: [String] = []

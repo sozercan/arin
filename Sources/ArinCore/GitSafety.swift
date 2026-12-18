@@ -92,9 +92,12 @@ public enum GitSafety {
                 return "the ignored files in \(relative(parent, to: worktree))/ are in a git repository"
             }
         }
-        for entry in entries where entry.hasSuffix("/") {
-            let path = (worktree as NSString).appendingPathComponent(String(entry.dropLast()))
-            guard !FileInfo.isSymlink(path) else { continue }
+        for entry in entries {
+            let path = (worktree as NSString).appendingPathComponent(entry.hasSuffix("/") ? String(entry.dropLast()) : entry)
+            guard await isGeneratedIgnoredItem(path, directory: entry.hasSuffix("/")) else {
+                return "ignored item \(entry) may contain local work"
+            }
+            guard entry.hasSuffix("/") else { continue }
             if let reason = await repositoryRefusal(in: path, skipPackageCaches: true) {
                 return "the ignored folder \(entry) \(reason)"
             }
@@ -102,6 +105,27 @@ public enum GitSafety {
         return nil
     }
 
+    private static func isGeneratedIgnoredItem(_ path: String, directory: Bool) async -> Bool {
+        if directory {
+            guard !FileInfo.isSymlink(path), let kind = await ProjectArtifactRule.classify(path) else { return false }
+            switch kind {
+            case .bin: return ProjectArtifactRule.binLooksGenerated(path).0
+            case .terraform, .venv: return false
+            default: return true
+            }
+        }
+        switch (path as NSString).lastPathComponent {
+        case ".DS_Store":
+            return TempRule.head(path, 8) == Data([0, 0, 0, 1, 66, 117, 100, 49])
+        case "Package.resolved":
+            let parent = (path as NSString).deletingLastPathComponent
+            guard FileInfo.exists(parent + "/Package.swift"), let data = TempRule.head(path, 1_048_576),
+                  let lock = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+            else { return false }
+            return lock["version"] is Int && lock["pins"] is [[String: Any]]
+        default: return false
+        }
+    }
 
     static func swiftPMCheckoutProblem(_ checkout: String) async -> String? {
         let status = await git(checkout, ["status", "--porcelain", "--ignored", "--untracked-files=all", "--ignore-submodules=none"])

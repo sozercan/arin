@@ -75,7 +75,7 @@ public struct Executor: Sendable {
             switch keep {
             case let .failure(error):
                 result = Self.skipped(candidate, "\(error)")
-            case let .success(list) where list.contains(candidate.id) || candidate.kept:
+            case let .success(list) where list.contains(candidate.id) || list.simulatorOverlap(candidate) != nil || candidate.kept:
                 result = Self.skipped(candidate, "on your keep list")
             case .success where !candidate.keepBlockers.isEmpty:
                 result = Self.skipped(candidate, candidate.keepBlockers.joined(separator: "; "))
@@ -238,6 +238,9 @@ public struct Executor: Sendable {
             for command in commands {
                 guard Guardrails.allows(command) else {
                     return result(.skipped, "refusing to run \(command.display)")
+                }
+                if command.executable == "xcrun", let reason = await SimulatorRule.refusal(command, candidate: candidate, state: state) {
+                    return result(.skipped, reason)
                 }
                 if let reason = await Self.preflight(command) { return result(.skipped, reason) }
                 let output = await Shell.run(command.executable, command.arguments, cwd: command.cwd, timeout: commandTimeout)
@@ -518,6 +521,9 @@ public struct Executor: Sendable {
                 return result(.skipped, "HEAD moved since the scan; rescan to recheck whether it's merged", false)
             }
         }
+        let status = await WorktreeRule.status(path)
+        guard status.ok else { return result(.skipped, "Git couldn't verify the worktree is clean", false) }
+        guard status.stdout.isEmpty else { return result(.failed, "Worktree has uncommitted or untracked files", false) }
         if let reason = await GitSafety.worktreeRefusal(path) {
             return result(.skipped, "not removed: \(reason)", false)
         }

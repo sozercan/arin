@@ -6,11 +6,15 @@ struct CandidateList: View {
     @Environment(AppModel.self) private var model
     var title: String
     @State private var rows = Set<Candidate.ID>()
+    @State private var reviewFocus: ReviewGroup?
 
     var body: some View {
         @Bindable var model = model
         let sort = model.sortColumn.comparators(ascending: model.sortAscending)
-        let items = model.visibleCandidates.sorted(using: sort)
+        let visible = model.visibleCandidates.sorted(using: sort)
+        let groups = model.level == .deep ? CandidateSelection.reviewGroups(in: visible) : []
+        let active = groups.first { $0.group == reviewFocus }
+        let items = active?.items ?? visible
         let focused = items.filter { rows.contains($0.id) }
 
         Group {
@@ -22,8 +26,44 @@ struct CandidateList: View {
                 }
             } else {
                 table(items, sort: sort)
+                    .safeAreaBar(edge: .top) {
+                        if !groups.isEmpty {
+                            HStack {
+                                Menu {
+                                    Button("Show All") { reviewFocus = nil }
+                                    Divider()
+                                    ForEach(groups, id: \.group) { group, _, bytes in
+                                        Button("\(group.title) · \(bytes.formattedBytes)") { reviewFocus = group }
+                                    }
+                                } label: {
+                                    Label(active?.group.title ?? "More to review", systemImage: "checklist")
+                                }
+                                .fixedSize()
+                                if let active {
+                                    Text(active.group.warning).font(.caption).foregroundStyle(.secondary)
+                                    Spacer()
+                                    if active.group != .scratch {
+                                        let allSelected = items.allSatisfy { model.selection.contains($0.id) }
+                                        Button(allSelected ? "Deselect Group" : "Select Group") {
+                                            model.setAll(items, selected: !allSelected)
+                                        }
+                                        .disabled(model.phase.isBusy)
+                                    }
+                                } else {
+                                    Text("\(groups.count) \(groups.count == 1 ? "group" : "groups") · \(groups.flatMap(\.items).dedupedBytes.formattedBytes) estimated")
+                                        .foregroundStyle(.secondary)
+                                    Spacer()
+                                }
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                        }
+                    }
             }
         }
+        .onChange(of: model.sidebar) { reviewFocus = nil }
+        .onChange(of: model.level) { reviewFocus = nil }
+        .onChange(of: model.report?.finishedAt) { reviewFocus = nil }
         .statusBar(model)
         .navigationTitle(title)
         .navigationSubtitle("\(items.count) items · \(items.dedupedBytes.formattedBytes)")
@@ -233,7 +273,6 @@ private struct CandidateInspector: View {
                         .foregroundStyle(.secondary)
                     Text(item.title)
                         .font(.title3.weight(.semibold))
-                        .fixedSize(horizontal: false, vertical: true)
                     HStack(alignment: .firstTextBaseline) {
                         Text(item.bytes > 0 ? item.bytes.formattedBytes : "Size unknown")
                             .font(.title2.weight(.semibold))

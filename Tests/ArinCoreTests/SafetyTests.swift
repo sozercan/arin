@@ -275,7 +275,7 @@ private func scanWorktree(_ box: Sandbox, repo: String, path: String) async thro
         #expect(done.detail.contains("merged"))
         for name in ["app", "app.wip", "app.hidden", "app.assumed"] {
             let c = try item(name)
-            #expect(c.blockers.contains { $0.contains("not pre-selected") }, "\(name): \(c.blockers)")
+            #expect(c.detail.contains("not pre-selected") && !c.isDefaultSelected(at: .deep), "\(name): \(c.detail)")
         }
     }
 
@@ -422,7 +422,6 @@ private func scanWorktree(_ box: Sandbox, repo: String, path: String) async thro
         let box = try Sandbox()
         defer { box.cleanup() }
         let (repo, wt) = try await mergedWorktree(box)
-        _ = try box.write("projects/app.done/scratch/out.log", "build output")
         let c = try await scanWorktree(box, repo: repo, path: wt)
         #expect(c.blockers.isEmpty, "\(c.blockers)")
         let result = await Executor(guardrails: box.guardrails).clean(c, state: .empty)

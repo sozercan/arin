@@ -21,6 +21,7 @@
 
 - Report partial removals with causes. Size what remains using the same accounting so a retry doesn't count freed bytes again. Only `ENOENT` is evidence that an unmeasured path is gone. An unread or unmeasured remainder that the executor detects is unknown, not an estimate of zero bytes left. A native command can exit nonzero after removing much of its target, so inspect what is left as well as the exit status.
 - Alert once per drop below the threshold; re-arm only above a recovery margin so hovering around the threshold does not spam alerts. Bare size suffixes (`K`, `M`, `G`, `T`) and IEC units use base 1024, SI units use base 1000, and bare numbers are bytes. CLI hook mode reports problems to stderr without failing the caller. Report staged update snapshots rather than offering to delete them. Offer local Time Machine snapshots separately, one date at a time, because their individual reclaimable sizes are not known in advance.
+- For two hours after a local cleanup, use the existing disk monitor and scans to record a follow-up at most once every ten minutes. The window covers an observed 95-minute delay. Stop the comparison at another local cleanup. Display the latest difference from the immediate reading separately because other activity can change disk usage in either direction.
 
 ## Consequences
 

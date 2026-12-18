@@ -211,7 +211,10 @@ func chosen(_ report: ScanReport, _ args: Args) -> [Candidate]? {
 func printHistory(json: Bool, remoteHost: String? = nil) {
     let entries = History().load()
     let scans = History.scans(entries).filter { $0.remoteHost == remoteHost }
-    let cleanups = History.cleanups(entries).filter { $0.remoteHost == remoteHost }
+    var cleanups = History.cleanups(entries).filter { $0.remoteHost == remoteHost }
+    if remoteHost == nil, let reading = cleanups.last?.observation(disk: Disk.status()) {
+        cleanups = History.cleanups(entries + [reading]).filter { $0.remoteHost == nil }
+    }
     let growth = scans.count >= 2 ? History.growth(from: scans[scans.count - 2], to: scans[scans.count - 1]) : []
     let anomalies = History.anomalies(in: scans)
     let forecast = History.forecast(from: scans)
@@ -253,6 +256,7 @@ func printHistory(json: Bool, remoteHost: String? = nil) {
     for cleanup in cleanups.suffix(20).reversed() {
         let cleaned = cleanup.items.filter { $0.status == .cleaned }.count
         print("\(cleanup.date.formatted(date: .abbreviated, time: .shortened))\(cleanup.auto ? " (auto)" : ""): freed \(max(cleanup.measuredBytes, 0).formattedBytes), \(cleaned)/\(cleanup.items.count) items, estimate \(cleanup.estimatedBytes.formattedBytes)")
+        if let reading = cleanup.followUpMessage { print("  \(reading)") }
     }
 }
 
@@ -371,6 +375,14 @@ func summarize(_ report: ScanReport, level: Level) {
     printTable(report.candidates, level: level)
     let selected = report.candidates.filter { $0.isDefaultSelected(at: level) }
     print("\nPre-selected at \(level.label): \(selected.count) items, \(selected.dedupedBytes.formattedBytes) (estimate)")
+    if level == .deep {
+        let groups = CandidateSelection.reviewGroups(in: report.candidates)
+        if !groups.isEmpty { print("\nOptional groups for review (estimates can overlap)") }
+        for (group, items, bytes) in groups {
+            print("  \(group.title) · \(bytes.formattedBytes) — \(group.warning)")
+            for item in items { print("    \(item.id)") }
+        }
+    }
     for insight in report.insights {
         print("\nⓘ \(insight.title)\(insight.bytes.map { " — \($0.formattedBytes)" } ?? "")\n  \(insight.detail)")
     }
