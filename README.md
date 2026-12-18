@@ -48,7 +48,7 @@ Download the DMG from the [latest release](https://github.com/sozercan/arin/rele
 | **Package caches** | Go, npm, uv, pnpm, bun, Homebrew |
 | **Xcode** | DerivedData, simulators and runtimes, archives |
 | **Project build output** | `node_modules`, `.build`, venvs, Cargo `target`, `.next`, Gradle `build`, `.dart_tool`, Zig caches, `.terraform`, and any folder tagged with `CACHEDIR.TAG` |
-| **Git worktrees** | Worktrees whose branch was merged, including squash merges |
+| **Git worktrees** | Worktrees whose branch was merged, including squash merges and branches combined into another PR |
 | **Containers & VMs** | Docker build cache and orphaned volumes, Lima and Colima downloads |
 | **Local AI models** | Ollama and LM Studio |
 | **Tool versions** | Old Codex, Claude and Copilot CLI releases, unused mise versions, extra Rust toolchains |
@@ -66,11 +66,15 @@ Download the DMG from the [latest release](https://github.com/sozercan/arin/rele
 
 Only items marked **Safe** at or below the chosen level are pre-selected. Build output in a project you changed, or ran a Claude Code session in, during the last 7 days is listed but not pre-selected.
 
+In **Deep**, open **More to review** to inspect recent build output, merged worktrees, duplicate CI simulators, signing clones and idle temporary files. **Select Group** adds the visible group to your selection. Inspect unrecognized temporary files individually. Group sizes can overlap when a worktree contains build output. The selected total counts that space once.
+
+Arin can delete duplicate simulators named `CI iPhone` and their app data after you select them. It keeps devices in use and at least one per runtime. Other available simulators still offer an individual reset.
+
 ## Built to be careful
 
 - **The agent can only advise.** It can't run commands that change anything or add actions; Arin's rules and guardrails decide what can be done. Agent verdicts can make an item more cautious, and less cautious only for items no rule recognizes.
 - **Private folders stay private.** Claude Code is denied reads of credentials and personal folders (`~/.ssh`, `~/.aws`, keychains, cookies, Mail, Messages, Documents). Codex's read-only sandbox blocks writes and network access but not reads, so for Codex that rule lives only in the prompt. GitHub Copilot can only list and read the folders under review, and never your home folder as a whole or the private folders above.
-- **Nothing that holds work.** Build output and temp folders are refused when git doesn't ignore them, tracks files in them, or a repository inside could hold commits that exist nowhere else (a clone in `.venv/src`, an edited SwiftPM checkout, a bare clone). A merged worktree is refused when an ignored folder in it holds a repository or a file is marked assume-unchanged or skip-worktree. Each check runs again right before the item is removed.
+- **Nothing that holds work.** Build output and temp folders are refused when git doesn't ignore them, tracks files in them, or a repository inside could hold commits that exist nowhere else (a clone in `.venv/src`, an edited SwiftPM checkout, a bare clone). A merged worktree is refused when it contains unrecognized ignored items, nested repositories with local work, or files marked assume-unchanged or skip-worktree. Each check runs again right before the item is removed.
 - **Never crosses volumes.** A folder with a disk image, network share, or other volume mounted inside it is refused, and deletes never follow symlinks. If part of an item can't be removed, Arin says what was left and why.
 - **Fails closed.** If Arin can't list open files, can't search a folder for repositories, or mise reports a tracked config it can't load, the item isn't cleaned.
 - **Always Keep.** Right-click an item and choose *Always Keep*. Kept items are never pre-selected, never sent for review, and refused by the cleaner, even when reached through another path or a symlink. If the keep list can't be read, Arin cleans nothing.
@@ -80,7 +84,7 @@ Only items marked **Safe** at or below the chosen level are pre-selected. Build 
 ## In the app
 
 - **Space map.** A treemap of everything the scan found, by category. Click a tile to select it.
-- **History.** Each scan and cleanup: what grew back, free space over time, and what each cleanup freed.
+- **History.** See what grew back, free space over time, and what each cleanup freed. For two hours after a local cleanup, History shows later changes in free space separately. Other activity can affect those readings.
 - **Menu bar gauge.** Free space at a glance, with an alert when it drops below your threshold.
 - **Uninstall apps.** *Applications* lists your apps by size. Double-click one, or drop it on the window, to see the preferences, caches, containers and other files it keeps in `~/Library`, then move them to the Trash with it. Files matched only by name, or shared with the developer's other apps, start unchecked. Homebrew apps are removed with `brew uninstall --cask`, and Apple's apps aren't offered.
 - **Auto mode.** Opt in, and when free space runs low Arin clears only caches that refill on their own. Turn on *Open at login* to keep it running after a restart.
@@ -93,6 +97,7 @@ The same engine runs headless. Everything is read-only or a dry run until you pa
 
 ```bash
 arin scan --level standard                 # find candidates
+arin scan --level deep                     # include optional review groups and their IDs
 arin review --agent claude                 # scan, then ask your agent
 arin clean --level quick                   # dry run: show what would go
 arin clean --level deep --older-than 90    # dry run: agent sessions untouched for 90+ days

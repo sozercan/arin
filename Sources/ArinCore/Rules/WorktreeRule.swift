@@ -107,7 +107,7 @@ struct WorktreeRule: Rule {
             _ = await Shell.run("git", ["-C", repo, "fetch", "--prune", "--quiet", "origin"], timeout: 120)
         }
         guard let base = await defaultBranch(repo) else { return result }
-        let prs = ctx.options.checkPullRequests ? await mergedPRs(repo) : [:]
+        let prs = ctx.options.checkPullRequests ? await mergedPRs(repo, base: base) : [:]
 
         let live = linked.filter { !$0.prunable && !$0.locked && FileInfo.isDirectory($0.path) }
         let classified = await concurrentMap(Array(live), limit: 6) { entry -> Candidate? in
@@ -117,27 +117,37 @@ struct WorktreeRule: Rule {
         return result
     }
 
+    static func status(_ path: String) async -> ShellResult {
+        await Shell.run(
+            "git", ["--no-optional-locks", "-C", path, "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"],
+            timeout: 60
+        )
+    }
+
     static func classify(
         _ entry: WorktreeEntry,
         repo: String,
         base: String,
-        prs: [String: [(oid: String, number: Int)]],
+        prs: [String: PR],
         ctx: ScanContext
     ) async -> Candidate? {
         guard let head = entry.head,
               let mergedBy = await mergedBy(head: head, branch: entry.branch, repo: repo, base: base, prs: prs)
         else { return nil }
 
-        let status = await Shell.run("git", ["--no-optional-locks", "-C", entry.path, "status", "--porcelain"], timeout: 60)
+        let status = await status(entry.path)
         guard status.ok else { return nil }
         let dirty = status.lines.count
         var risk: Risk = dirty == 0 ? .safe : .review
         var notes: [String] = [mergedBy.prefix(1).uppercased() + mergedBy.dropFirst() + "."]
-        if dirty > 0 { notes.append("Has \(dirty) uncommitted or untracked files; `git worktree remove` will refuse until you look.") }
+        if dirty > 0 { notes.append("Has \(dirty) uncommitted or untracked files. Arin will keep this worktree.") }
         var blockers: [String] = []
         if ctx.state.isBusy(entry.path) { blockers.append("a process is working inside it") }
         if dirty == 0, let refusal = await GitSafety.worktreeRefusal(entry.path) {
             blockers.append("not removed: \(refusal)")
+        }
+        if let pr = prs[head], pr.headRefName != entry.branch {
+            risk = .review
         }
         if entry.path.contains("/.t3/worktrees/") {
             risk = max(risk, .review)
@@ -159,7 +169,8 @@ struct WorktreeRule: Rule {
             paths: [entry.path],
             action: .removeWorktree(repo: repo, path: entry.path, head: head),
             lastModified: FileInfo.modified(entry.path),
-            blockers: blockers
+            blockers: blockers,
+            reviewGroup: dirty == 0 && blockers.isEmpty && risk == .review ? .mergedWorktrees : nil
         )
     }
 
@@ -168,21 +179,17 @@ struct WorktreeRule: Rule {
         branch: String?,
         repo: String,
         base: String,
-        prs: [String: [(oid: String, number: Int)]]
+        prs: [String: PR],
+        allowCrossBranch: Bool = true
     ) async -> String? {
         let ancestor = await Shell.run("git", ["--no-optional-locks", "-C", repo, "merge-base", "--is-ancestor", head, base], timeout: 20)
         if ancestor.status == 0 { return "already in \(base)" }
-        guard let branch else { return nil }
-        if let local = await landedLocally(head: head, repo: repo, base: base) {
-            return local
+        guard branch != nil else { return nil }
+        if let pr = prs[head], allowCrossBranch || pr.headRefName == branch {
+            if pr.headRefOid == head { return "PR #\(pr.number) merged at this commit" }
+            return "this commit is in the history of merged PR #\(pr.number) (\(pr.headRefName))"
         }
-        guard let matches = prs[branch] else { return nil }
-        for pr in matches {
-            if pr.oid == head { return "PR #\(pr.number) merged at this commit" }
-            let behind = await Shell.run("git", ["--no-optional-locks", "-C", repo, "merge-base", "--is-ancestor", head, pr.oid], timeout: 20)
-            if behind.status == 0 { return "PR #\(pr.number) merged; this branch is behind its final commit" }
-        }
-        return nil
+        return await landedLocally(head: head, repo: repo, base: base)
     }
 
     static func landedLocally(head: String, repo: String, base: String) async -> String? {
@@ -241,21 +248,22 @@ struct WorktreeRule: Rule {
         var number: Int
         var headRefName: String
         var headRefOid: String
+        var baseRefName: String?
     }
 
-    static func mergedPRs(_ repo: String, cacheURL: URL = MergedPRCache.defaultURL, now: Date = Date()) async -> [String: [(oid: String, number: Int)]] {
+    static func mergedPRs(_ repo: String, base: String, cacheURL: URL = MergedPRCache.defaultURL, now: Date = Date()) async -> [String: PR] {
         guard Shell.which("gh") != nil else { return [:] }
         let remote = await Shell.run("git", ["--no-optional-locks", "-C", repo, "remote", "get-url", "origin"], timeout: 10)
         guard remote.ok,
               let remoteURL = remote.lines.first?.trimmingCharacters(in: .whitespacesAndNewlines),
               let ghRepo = githubRepoSlug(from: remoteURL)
         else { return [:] }
-        if let cached = MergedPRCache.load(from: cacheURL).fresh(for: ghRepo, now: now) {
-            return prMap(cached)
+        if let cached = MergedPRCache.load(from: cacheURL).fresh(for: ghRepo, now: now), cached.allSatisfy({ $0.baseRefName != nil }) {
+            return await prMap(cached, repo: repo, base: base)
         }
         let result = await Shell.run(
             "gh",
-            ["pr", "list", "--repo", ghRepo, "--state", "merged", "--limit", "1000", "--json", "number,headRefName,headRefOid"],
+            ["pr", "list", "--repo", ghRepo, "--state", "merged", "--limit", "1000", "--json", "number,headRefName,headRefOid,baseRefName"],
             cwd: repo,
             timeout: 90
         )
@@ -264,7 +272,7 @@ struct WorktreeRule: Rule {
             return [:]
         }
         MergedPRCache.record(repoKey: ghRepo, prs: prs, failed: false, at: cacheURL, now: now)
-        return prMap(prs)
+        return await prMap(prs, repo: repo, base: base)
     }
 
     static func githubRepoSlug(from remoteURL: String) -> String? {
@@ -289,10 +297,35 @@ struct WorktreeRule: Rule {
         return "\(parts[0].lowercased())/\(parts[1].lowercased())"
     }
 
-    private static func prMap(_ prs: [PR]) -> [String: [(oid: String, number: Int)]] {
-        var map: [String: [(oid: String, number: Int)]] = [:]
-        for pr in prs { map[pr.headRefName, default: []].append((pr.headRefOid, pr.number)) }
-        return map
+    static func prMap(_ prs: [PR], repo: String, base: String) async -> [String: PR] {
+        let branch = base.hasPrefix("origin/") ? String(base.dropFirst(7)) : base
+        var index: [String: PR] = [:]
+        for pr in prs where pr.baseRefName == branch && pr.headRefOid.wholeMatch(of: /[0-9a-f]{40}/) != nil {
+            index[pr.headRefOid] = pr
+        }
+        guard !index.isEmpty else { return [:] }
+        let git = ["--no-optional-locks", "-C", repo]
+        let localOnly = ["GIT_NO_LAZY_FETCH": "1"]
+        let objects = await Shell.run(
+            "git", git + ["cat-file", "--batch-check=%(objectname) %(objecttype)"],
+            input: index.keys.joined(separator: "\n") + "\n", environment: localOnly, timeout: 20
+        )
+        guard objects.ok else { return index }
+        let tips = objects.lines.filter { $0.hasSuffix(" commit") }.map { String($0.prefix(40)) }
+        guard !tips.isEmpty else { return index }
+        let history = await Shell.run(
+            "git", git + ["rev-list", "--topo-order", "--parents", "--max-count=50000", "^" + base] + tips,
+            environment: localOnly, timeout: 30
+        )
+        guard history.ok else { return index }
+        var pending: [String: PR] = [:]
+        for line in history.lines {
+            let ids = line.split(separator: " ").map(String.init)
+            guard let head = ids.first, let pr = index[head] ?? pending.removeValue(forKey: head) else { continue }
+            index[head] = pr
+            for parent in ids.dropFirst() { pending[parent] = pr }
+        }
+        return index
     }
 }
 

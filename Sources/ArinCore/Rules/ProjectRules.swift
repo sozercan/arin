@@ -66,12 +66,20 @@ struct ProjectArtifactRule: Rule {
             if let refusal = await Self.refusal(path) {
                 blockers.append("not cleaned: \(refusal)")
             }
+            var reviewGroup: ReviewGroup?
             if let active = ProjectActivity.lastActivity(project: project, artifact: path),
                ctx.now.timeIntervalSince(active) < Self.activeWindow {
                 if ctx.now.timeIntervalSince(active) >= Self.mergedActiveWindow, let mergedBy = await merged.mergedBy(project) {
                     detail += " Its worktree is merged (\(mergedBy)), so a day without changes is enough to count it as idle."
                 } else {
-                    blockers.append("project changed \(ProjectActivity.describe(active, now: ctx.now)), so it's not pre-selected")
+                    let activity = "project changed \(ProjectActivity.describe(active, now: ctx.now))"
+                    if blockers.isEmpty, risk == .safe, kind != .bin, kind != .venv {
+                        reviewGroup = .recentBuilds
+                        risk = .review
+                        detail += " This \(activity), so it's not pre-selected."
+                    } else {
+                        blockers.append("\(activity), so it's not pre-selected")
+                    }
                 }
             }
             return Candidate(
@@ -86,7 +94,8 @@ struct ProjectArtifactRule: Rule {
                 paths: [path],
                 action: .delete([path]),
                 lastModified: FileInfo.modified(path),
-                blockers: blockers
+                blockers: blockers,
+                reviewGroup: reviewGroup
             )
         }.compactMap { $0 }
     }
@@ -151,11 +160,8 @@ struct ProjectArtifactRule: Rule {
     static func isTaggedCache(_ path: String) -> Bool {
         let name = (path as NSString).lastPathComponent
         guard name.hasPrefix(".") || name.lowercased().contains("cache") else { return false }
-        guard let handle = FileHandle(forReadingAtPath: (path as NSString).appendingPathComponent("CACHEDIR.TAG")),
-              let head = try? handle.read(upToCount: 43)
-        else { return false }
-        try? handle.close()
-        guard String(decoding: head, as: UTF8.self) == "Signature: 8a477f597d28d172789f06886806bc55" else { return false }
+        guard let head = TempRule.head((path as NSString).appendingPathComponent("CACHEDIR.TAG"), TempRule.cacheTagSignature.utf8.count),
+              String(decoding: head, as: UTF8.self) == TempRule.cacheTagSignature else { return false }
         let projectMarkers = [".git", "package.json", "Package.swift", "go.mod", "Cargo.toml", "pyproject.toml", "Makefile"]
         return !projectMarkers.contains(where: { FileInfo.exists((path as NSString).appendingPathComponent($0)) })
     }
@@ -225,7 +231,7 @@ func concurrentMap<T: Sendable, R: Sendable>(
 }
 
 actor MergedWorktrees {
-    typealias RepoInfo = (base: String?, prs: [String: [(oid: String, number: Int)]])
+    typealias RepoInfo = (base: String?, prs: [String: WorktreeRule.PR])
 
     private let checkPullRequests: Bool
     private var repos: [String: Task<RepoInfo, Never>] = [:]
@@ -256,14 +262,14 @@ actor MergedWorktrees {
     }
 
     private func check(worktree: String, common: String, head: String) async -> String? {
-        let status = await Shell.run(
-            "git", ["--no-optional-locks", "-C", worktree, "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"], timeout: 60
-        )
+        let status = await WorktreeRule.status(worktree)
         guard status.ok, status.lines.isEmpty, await GitSafety.worktreeRefusal(worktree) == nil else { return nil }
         let branch = await Shell.run("git", ["--no-optional-locks", "-C", worktree, "branch", "--show-current"], timeout: 10).lines.first
         let info = await info(Guardrails.canonical(common), checkout: worktree)
         guard let base = info.base else { return nil }
-        return await WorktreeRule.mergedBy(head: head, branch: branch, repo: worktree, base: base, prs: info.prs)
+        return await WorktreeRule.mergedBy(
+            head: head, branch: branch, repo: worktree, base: base, prs: info.prs, allowCrossBranch: false
+        )
     }
 
     private func info(_ common: String, checkout: String) async -> RepoInfo {
@@ -271,7 +277,8 @@ actor MergedWorktrees {
         let checkPullRequests = checkPullRequests
         let task = Task<RepoInfo, Never> {
             let base = await WorktreeRule.defaultBranch(checkout)
-            let prs = base != nil && checkPullRequests ? await WorktreeRule.mergedPRs(checkout) : [:]
+            var prs: [String: WorktreeRule.PR] = [:]
+            if let base, checkPullRequests { prs = await WorktreeRule.mergedPRs(checkout, base: base) }
             return (base, prs)
         }
         repos[common] = task

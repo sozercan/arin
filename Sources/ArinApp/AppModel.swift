@@ -691,6 +691,9 @@ final class AppModel {
     private func tick() async {
         guard !target.isRemote else { return }
         refreshDisk()
+        if !phase.isBusy, let reading = cleanupRecords.last?.observation(disk: disk) {
+            appendHistory(reading)
+        }
         let alert = LowSpacePolicy.evaluate(free: disk.freeBytes, threshold: lowSpaceThreshold, alerted: notifiedLowSpace)
         guard isLowOnSpace else {
             notifiedLowSpace = alert.alerted

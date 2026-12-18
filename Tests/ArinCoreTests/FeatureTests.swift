@@ -216,7 +216,7 @@ private func setModified(_ path: String, daysAgo: Double) throws {
         let idle = try #require(found.first { $0.paths == ["\(box.root)/projects/idle/node_modules"] })
         let active = try #require(found.first { $0.paths == ["\(box.root)/projects/active/node_modules"] })
         #expect(idle.blockers.isEmpty && idle.isDefaultSelected(at: .standard))
-        #expect(active.blockers.contains { $0.contains("project changed today") })
+        #expect(active.detail.contains("project changed today") && active.effectiveRisk == .review)
         #expect(!active.isDefaultSelected(at: .deep))
     }
 

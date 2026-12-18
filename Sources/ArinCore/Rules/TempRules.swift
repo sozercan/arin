@@ -73,7 +73,8 @@ struct TempRule: Rule {
             action: .delete([entry]),
             lastModified: FileInfo.modified(entry),
             blockers: blockers,
-            minIdleSeconds: idle
+            minIdleSeconds: idle,
+            reviewGroup: cache == nil && blockers.isEmpty ? .scratch : nil
         )]
     }
 }
@@ -133,7 +134,8 @@ struct CodeSignCloneRule: Rule {
                 bytes: bytes,
                 paths: idle,
                 action: .delete(idle),
-                lastModified: idle.compactMap(FileInfo.modified).max()
+                lastModified: idle.compactMap(FileInfo.modified).max(),
+                reviewGroup: .signingClones
             ))
         }
         return result

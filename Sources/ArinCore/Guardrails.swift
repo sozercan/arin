@@ -215,6 +215,17 @@ public struct Guardrails: Sendable {
             value.wholeMatch(of: /[A-Za-z0-9][A-Za-z0-9._:\/@+-]*/) != nil && !value.contains("..")
         }
         switch command.executable {
+        case "xcrun":
+            guard command.cwd == nil else { return false }
+            if args == ["simctl", "delete", "unavailable"] { return true }
+            if args.count == 4 && args.starts(with: ["simctl", "runtime", "delete"]) {
+                return isName(args[3]) && args[3] != "all"
+            }
+            guard args.count >= 3, args.starts(with: ["simctl", "delete"])
+                || (args.count == 3 && args.starts(with: ["simctl", "erase"])) else { return false }
+            let ids = args.dropFirst(2)
+            return ids.allSatisfy { UUID(uuidString: $0)?.uuidString == $0.uppercased() }
+                && Set(ids.map { $0.uppercased() }).count == ids.count
         case "tmutil":
             return args.count == 2 && args[0] == "deletelocalsnapshots"
                 && args[1].wholeMatch(of: /\d{4}-\d{2}-\d{2}-\d{6}/) != nil

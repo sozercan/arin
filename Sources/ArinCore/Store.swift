@@ -74,6 +74,20 @@ public struct KeepList: Codable, Sendable, Equatable {
 
     public func contains(_ id: String) -> Bool { entries.contains { $0.id == id } }
 
+    func simulatorOverlap(_ candidate: Candidate) -> Entry? {
+        guard candidate.ruleID == "xcode.simulators" else { return nil }
+        let ids = Set(candidate.paths.map { path in
+            let folder = path.hasSuffix("/data") ? (path as NSString).deletingLastPathComponent : path
+            return (folder as NSString).lastPathComponent.uppercased()
+        })
+        return entries.first { entry in
+            guard entry.remoteHost == nil, entry.id.hasPrefix("xcode.simulators:") else { return false }
+            let key = String(entry.id.dropFirst("xcode.simulators:".count))
+            if ids.contains(key.uppercased()) { return true }
+            return entry.paths?.contains { ids.contains(($0 as NSString).lastPathComponent.uppercased()) } == true
+        }
+    }
+
     public func keptEntry(insideOrAt target: String, remoteHost: String? = nil) -> Entry? {
         KeptPaths(entries, remoteHost: remoteHost).insideOrAt(target)
     }
@@ -208,7 +222,9 @@ public extension [Candidate] {
             switch keep {
             case let .success(list):
                 copy.kept = list.contains(candidate.id)
-                if !copy.kept, let inside = candidate.paths.lazy.compactMap({ kept?.insideOrAt($0) }).first {
+                if !copy.kept, let conflict = list.simulatorOverlap(candidate) {
+                    copy.blockers.append("overlaps \(conflict.title)\(KeepList.keptBlockerSuffix)")
+                } else if !copy.kept, let inside = candidate.paths.lazy.compactMap({ kept?.insideOrAt($0) }).first {
                     copy.blockers.append("contains \(inside.title)\(KeepList.keptBlockerSuffix)")
                 }
             case .failure:
@@ -287,6 +303,11 @@ public struct ScanRecord: Codable, Sendable, Hashable {
 }
 
 public struct CleanupRecord: Codable, Sendable, Hashable {
+    public struct FollowUp: Codable, Sendable, Hashable {
+        public var date: Date
+        public var freeBytes: Int64
+    }
+
     public var date: Date
     public var auto: Bool
     public var freeBefore: Int64
@@ -295,8 +316,25 @@ public struct CleanupRecord: Codable, Sendable, Hashable {
     public var items: [CleanupItemResult]
     public var uninstalled: String?
     public var remoteHost: String?
+    public var followUp: FollowUp?
 
     public var measuredBytes: Int64 { freeAfter - freeBefore }
+
+    public var followUpMessage: String? {
+        guard let followUp else { return nil }
+        let delta = followUp.freeBytes - freeAfter
+        let minutes = Int(followUp.date.timeIntervalSince(date) / 60)
+        let change = delta == 0 ? "unchanged" : "\(abs(delta).formattedBytes) \(delta > 0 ? "more" : "less") free"
+        return "\(minutes) min later, \(change) on disk. Other activity can affect this reading."
+    }
+
+    public func observation(disk: DiskStatus, now: Date = Date()) -> HistoryEntry? {
+        guard remoteHost == nil, uninstalled == nil, freeAfter > 0, disk.totalBytes > 0,
+              items.contains(where: { $0.status == .cleaned || $0.status == .partial }),
+              now.timeIntervalSince(date) <= 2 * 3600,
+              now.timeIntervalSince(followUp?.date ?? date) >= 600 else { return nil }
+        return .observation(cleanup: date, date: now, freeBytes: disk.freeBytes)
+    }
 
     public init(_ report: CleanupReport, auto: Bool, uninstalled: String? = nil, remoteHost: String? = nil, date: Date = Date()) {
         self.date = date
@@ -313,11 +351,13 @@ public struct CleanupRecord: Codable, Sendable, Hashable {
 public enum HistoryEntry: Codable, Sendable, Hashable {
     case scan(ScanRecord)
     case cleanup(CleanupRecord)
+    case observation(cleanup: Date, date: Date, freeBytes: Int64)
 
     public var date: Date {
         switch self {
         case let .scan(record): record.date
         case let .cleanup(record): record.date
+        case let .observation(_, date, _): date
         }
     }
 }
@@ -400,7 +440,26 @@ public struct History: Sendable {
     }
 
     public static func cleanups(_ entries: [HistoryEntry]) -> [CleanupRecord] {
-        entries.compactMap { if case let .cleanup(record) = $0 { record } else { nil } }
+        var records: [CleanupRecord] = []
+        var local: Int?
+        for entry in entries {
+            switch entry {
+            case let .cleanup(record):
+                if record.remoteHost == nil { local = records.count }
+                records.append(record)
+            case let .observation(cleanup, date, freeBytes):
+                if let local, records[local].date == cleanup {
+                    records[local].followUp = .init(date: date, freeBytes: freeBytes)
+                }
+            case let .scan(scan):
+                guard let local, scan.remoteHost == nil else { continue }
+                let disk = DiskStatus(totalBytes: scan.totalBytes, freeBytes: scan.freeBytes, availableForImportantUsage: 0)
+                if records[local].observation(disk: disk, now: scan.date) != nil {
+                    records[local].followUp = .init(date: scan.date, freeBytes: scan.freeBytes)
+                }
+            }
+        }
+        return records
     }
 
     public static func growth(from previous: ScanRecord, to current: ScanRecord, minimum: Int64 = 256 * 1024 * 1024) -> [Growth] {

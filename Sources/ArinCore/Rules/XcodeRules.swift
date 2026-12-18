@@ -75,8 +75,9 @@ struct DerivedDataRule: Rule {
                 paths: recent,
                 action: .delete(recent),
                 lastModified: recent.compactMap(FileInfo.modified).max(),
-                blockers: ["built within the last 3 hours"],
-                blockingProcesses: ["xcodebuild"]
+                blockers: ctx.state.blockers(paths: recent, processes: ["xcodebuild"], minIdle: nil),
+                blockingProcesses: ["xcodebuild"],
+                reviewGroup: .recentBuilds
             ))
         }
         if !holdingWork.isEmpty {
@@ -150,6 +151,53 @@ enum Simctl {
 struct SimulatorRule: Rule {
     let id = "xcode.simulators"
     let name = "Simulators"
+    static let duplicateID = "xcode.simulators:ci-duplicates"
+
+    static func duplicates(
+        in devices: [(runtime: String, device: SimDevice)], state: SystemState
+    ) -> [(id: String, path: String)] {
+        let ci = devices.filter { $0.device.isAvailable && $0.device.name == "CI iPhone" }
+        var result: [(id: String, path: String)] = []
+        for group in Dictionary(grouping: ci, by: \.runtime).values where group.count > 1 {
+            let idle = group.map(\.device).filter { device in
+                guard device.state == "Shutdown", UUID(uuidString: device.udid) != nil,
+                      let data = device.dataPath, data.hasSuffix("/\(device.udid)/data") else { return false }
+                return !state.isBusy((data as NSString).deletingLastPathComponent)
+            }
+            let keep = idle.count == group.count ? idle.max {
+                ($0.lastUsedAt ?? "", $0.udid) < ($1.lastUsedAt ?? "", $1.udid)
+            }?.udid : nil
+            for device in idle where device.udid != keep {
+                guard let path = device.dataPath else { continue }
+                result.append((device.udid, (path as NSString).deletingLastPathComponent))
+            }
+        }
+        return result.sorted { $0.id < $1.id }
+    }
+
+    static func refusal(_ command: CommandSpec, candidate: Candidate, state: SystemState) async -> String? {
+        let args = command.arguments
+        if args.starts(with: ["simctl", "erase"]) {
+            let devices = await Simctl.devices()
+            guard let device = devices.first(where: { $0.device.udid == args.last })?.device,
+                  device.state == "Shutdown", device.isAvailable,
+                  let data = device.dataPath, candidate.paths == [data]
+            else { return "Simulator is running or changed since the scan." }
+        } else if args == ["simctl", "delete", "unavailable"] {
+            let unavailable = await Simctl.devices().filter { !$0.device.isAvailable }
+            let paths = unavailable.compactMap { $0.device.dataPath.map { ($0 as NSString).deletingLastPathComponent } }
+            guard !paths.isEmpty, paths.count == unavailable.count, Set(paths) == Set(candidate.paths),
+                  unavailable.allSatisfy({ $0.device.state == "Shutdown" })
+            else { return "Unavailable simulators changed since the scan. Scan again." }
+        } else if args.starts(with: ["simctl", "delete"]) {
+            let ids = Array(args.dropFirst(2))
+            let current = duplicates(in: await Simctl.devices(), state: state)
+            guard candidate.id == duplicateID, ids.count == candidate.paths.count,
+                  zip(ids, candidate.paths).allSatisfy({ id, path in current.contains { $0.id == id && $0.path == path } })
+            else { return "CI simulators changed or are in use. Scan again." }
+        }
+        return nil
+    }
 
     func discover(_ ctx: ScanContext) async throws -> [Candidate] {
         let all = await Simctl.devices()
@@ -174,7 +222,27 @@ struct SimulatorRule: Rule {
             ))
         }
 
-        let available = all.filter { $0.device.isAvailable }
+        let duplicates = Self.duplicates(in: all, state: ctx.state)
+        let ids = duplicates.map(\.id)
+        let paths = duplicates.map(\.path)
+        if !ids.isEmpty {
+            result.append(Candidate(
+                ruleID: id,
+                key: "ci-duplicates",
+                title: "Delete duplicate CI iPhone simulators (\(ids.count))",
+                detail: "Removes shut-down devices named CI iPhone and their app data. Keeps devices in use and at least one per runtime.",
+                category: .xcode,
+                level: .deep,
+                risk: .review,
+                bytes: await Size.total(paths),
+                paths: paths,
+                action: .commands([CommandSpec("xcrun", ["simctl", "delete"] + ids)]),
+                reviewGroup: .ciSimulators
+            ))
+        }
+
+        let grouped = Set(ids)
+        let available = all.filter { $0.device.isAvailable && !grouped.contains($0.device.udid) }
         let dataPaths = available.compactMap(\.device.dataPath)
         let sizes = await Size.allocated(dataPaths)
         for (runtime, device) in available {

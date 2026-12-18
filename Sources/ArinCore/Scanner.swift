@@ -145,6 +145,7 @@ public struct Scanner: Sendable {
         var insights: [Insight] = []
         for rule in insightRules { insights += await rule.insights(ctx) }
         if !state.openFilesKnown {
+            for index in candidates.indices { candidates[index].reviewGroup = nil }
             insights.append(Insight(
                 id: "lsof-unavailable",
                 title: "Open-file check unavailable",
