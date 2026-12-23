@@ -61,7 +61,7 @@ import Testing
         #expect(scan(box, tree, after: Changes(paths: [deep], rescanDirs: [], lost: false)) == nil)
     }
 
-    @Test func journalReportsTheFolderWhoseFileChanged() async throws {
+    @Test func journalReplayReportsChangedFolders() async throws {
         let box = try Sandbox()
         defer { box.cleanup() }
         let file = try box.write("home/tree/deep/file")
