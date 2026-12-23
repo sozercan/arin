@@ -2,18 +2,42 @@ import CoreServices
 import Foundation
 
 final class SizeCache: @unchecked Sendable {
+    struct Identity: Codable, Equatable {
+        var device: Int32
+        var inode: UInt64
+        var changedSeconds: Int
+        var changedNanoseconds: Int
+
+        init?(_ path: String) {
+            var info = stat()
+            guard lstat(path, &info) == 0 else { return nil }
+            device = info.st_dev
+            inode = info.st_ino
+            changedSeconds = info.st_ctimespec.tv_sec
+            changedNanoseconds = info.st_ctimespec.tv_nsec
+        }
+    }
+
+    struct Entry: Codable, Equatable {
+        var bytes: Int64
+        var identity: Identity
+    }
+
     struct State: Codable {
         var eventID: UInt64
-        var sizes: [String: Int64]
+        var journalIDs: Set<String>
+        var entries: [String: Entry]
         var updatedAt: Date
     }
 
+    static let longestReplay: UInt64 = 750_000
     static let shared = SizeCache(url: ArinStore.directory.appendingPathComponent("size-cache.json"))
 
     private let url: URL
     private let lock = NSLock()
-    private var entries: [String: Int64] = [:]
+    private var entries: [String: Entry] = [:]
     private var watchedRoots: [String] = []
+    private var journalIDs: Set<String> = []
     private var eventID: UInt64 = 0
     private var dirty = false
     private var activeScans = 0
@@ -23,46 +47,30 @@ final class SizeCache: @unchecked Sendable {
     }
 
     func prepare(roots: [String]) {
-        let canonicalRoots = Array(Set(roots.map { Guardrails.canonical($0) }))
+        let journals = Dictionary(roots.map { (Self.key($0), FSEventsJournal.id(of: $0)) }, uniquingKeysWith: { first, _ in first })
+            .compactMapValues { $0 }
         let nowID = FSEventsGetCurrentEventId()
-        let saved = loadFromDisk()
-        guard let saved, saved.eventID > 0, saved.eventID <= nowID else {
-            lock.withLock {
-                entries = [:]
-                watchedRoots = canonicalRoots
-                eventID = nowID
-                activeScans += 1
-                dirty = nowID > 0
-            }
-            return
-        }
-        guard let changes = FSEventsJournal.changes(under: canonicalRoots, since: saved.eventID, until: nowID, timeout: 2.0),
-              !changes.lost
-        else {
-            lock.withLock {
-                entries = [:]
-                watchedRoots = canonicalRoots
-                eventID = nowID
-                activeScans += 1
-                dirty = true
-            }
-            return
-        }
-        let invalidated = changes.paths + changes.rescanDirs
-        var kept: [String: Int64] = [:]
-        for (path, bytes) in saved.sizes {
-            guard Self.isCovered(path, by: canonicalRoots) else { continue }
-            if !Self.isAffected(path, by: invalidated) {
-                kept[path] = bytes
-            }
-        }
+        let kept = unchangedEntries(journals: journals, until: nowID)
         lock.withLock {
             entries = kept
-            watchedRoots = canonicalRoots
+            watchedRoots = Array(journals.keys)
+            journalIDs = Set(journals.values)
             eventID = nowID
             activeScans += 1
-            dirty = kept.count != saved.sizes.count || nowID != saved.eventID
+            dirty = nowID > 0
         }
+    }
+
+    private func unchangedEntries(journals: [String: String], until nowID: UInt64) -> [String: Entry] {
+        let roots = Array(journals.keys)
+        guard let saved = loadFromDisk(), !saved.entries.isEmpty,
+              Set(journals.values).isSubset(of: saved.journalIDs),
+              saved.eventID > 0, saved.eventID <= nowID, nowID - saved.eventID <= Self.longestReplay,
+              let changes = FSEventsJournal.changes(under: roots, since: saved.eventID, until: nowID, timeout: 5),
+              !changes.lost
+        else { return [:] }
+        let changed = ChangedPaths(changes.paths, subtrees: changes.rescanDirs)
+        return saved.entries.filter { Self.isCovered($0.key, by: roots) && !changed.affects($0.key) }
     }
 
     func finishScan() {
@@ -73,38 +81,43 @@ final class SizeCache: @unchecked Sendable {
     }
 
     func lookup(_ path: String) -> Int64? {
-        let key = Guardrails.canonical(path)
-        return lock.withLock {
+        let key = Self.key(path)
+        let entry: Entry? = lock.withLock {
             guard activeScans > 0, Self.isCovered(key, by: watchedRoots) else { return nil }
             return entries[key]
         }
+        guard let entry, entry.identity == Identity(path) else { return nil }
+        return entry.bytes
     }
 
-    func store(_ path: String, bytes: Int64) {
-        let key = Guardrails.canonical(path)
+    func store(_ path: String, bytes: Int64, identity: Identity?) {
+        guard let identity else { return }
+        let key = Self.key(path)
+        let entry = Entry(bytes: bytes, identity: identity)
         lock.withLock {
             guard activeScans > 0, Self.isCovered(key, by: watchedRoots) else { return }
-            if entries[key] != bytes {
-                entries[key] = bytes
+            if entries[key] != entry {
+                entries[key] = entry
                 dirty = true
             }
         }
     }
 
     func invalidate(_ paths: [String]) {
-        let normalized = paths.map { Guardrails.canonical($0) }
+        let normalized = paths.map(Self.key)
         guard !normalized.isEmpty else { return }
+        let changed = ChangedPaths([], subtrees: normalized)
         let snapshot: State? = lock.withLock {
             if activeScans > 0 {
                 let before = entries.count
-                entries = entries.filter { !Self.isAffected($0.key, by: normalized) }
+                entries = entries.filter { !changed.affects($0.key) }
                 if entries.count != before { dirty = true }
                 return nil
             }
             guard var saved = loadFromDisk() else { return nil }
-            let before = saved.sizes.count
-            saved.sizes = saved.sizes.filter { !Self.isAffected($0.key, by: normalized) }
-            guard saved.sizes.count != before else { return nil }
+            let before = saved.entries.count
+            saved.entries = saved.entries.filter { !changed.affects($0.key) }
+            guard saved.entries.count != before else { return nil }
             saved.updatedAt = Date()
             return saved
         }
@@ -119,7 +132,7 @@ final class SizeCache: @unchecked Sendable {
         let snapshot: State? = lock.withLock {
             guard activeScans > 0, dirty else { return nil }
             dirty = false
-            return State(eventID: eventID, sizes: entries, updatedAt: Date())
+            return State(eventID: eventID, journalIDs: journalIDs, entries: entries, updatedAt: Date())
         }
         guard let snapshot else { return }
         writeSnapshot(snapshot)
@@ -133,21 +146,46 @@ final class SizeCache: @unchecked Sendable {
         }
     }
 
+    static func key(_ path: String) -> String {
+        if !FileInfo.isSymlink(path), let resolved = resolve(path) { return resolved }
+        let parent = (path as NSString).deletingLastPathComponent
+        guard let resolved = resolve(parent) else { return Guardrails.canonical(path) }
+        return (resolved as NSString).appendingPathComponent((path as NSString).lastPathComponent)
+    }
+
+    private static func resolve(_ path: String) -> String? {
+        guard let resolved = realpath(path, nil) else { return nil }
+        defer { free(resolved) }
+        return String(cString: resolved)
+    }
+
     static func isCovered(_ path: String, by roots: [String]) -> Bool {
         roots.contains { root in
             path == root || path.hasPrefix(root == "/" ? "/" : root + "/")
         }
     }
 
-    static func isAffected(_ cachedPath: String, by changedPaths: [String]) -> Bool {
-        for changed in changedPaths {
-            if cachedPath == changed
-                || cachedPath.hasPrefix(changed + "/")
-                || changed.hasPrefix(cachedPath + "/") {
-                return true
+    struct ChangedPaths {
+        private var containing: Set<String> = []
+        private let subtrees: Set<String>
+
+        init(_ paths: [String], subtrees: [String]) {
+            self.subtrees = Set(subtrees)
+            for path in paths + subtrees {
+                for ancestor in Self.ancestry(of: path) where !containing.insert(ancestor).inserted { break }
             }
         }
-        return false
+
+        func affects(_ path: String) -> Bool {
+            containing.contains(path) || !subtrees.isEmpty && Self.ancestry(of: path).contains { subtrees.contains($0) }
+        }
+
+        private static func ancestry(of path: String) -> some Sequence<String> {
+            sequence(first: path) { current in
+                guard current != "/", let slash = current.lastIndex(of: "/") else { return nil }
+                return slash == current.startIndex ? "/" : String(current[..<slash])
+            }
+        }
     }
 
     private func loadFromDisk() -> State? {
@@ -175,6 +213,12 @@ enum FSEventsJournal {
             self.until = until
             self.semaphore = semaphore
         }
+    }
+
+    static func id(of root: String) -> String? {
+        var info = stat()
+        guard stat(root, &info) == 0, let uuid = FSEventsCopyUUIDForDevice(info.st_dev) else { return nil }
+        return CFUUIDCreateString(nil, uuid) as String
     }
 
     static func changes(under roots: [String], since: UInt64, until: UInt64, timeout: TimeInterval) -> Changes? {

@@ -100,14 +100,20 @@ public struct Scanner: Sendable {
     public func scan(progress: (@Sendable (ScanEvent) -> Void)? = nil) async -> ScanReport {
         let started = Date()
         let cacheEnabled = options.home == NSHomeDirectory()
+        async let captured = SystemState.capture()
         if cacheEnabled {
             let roots = Array(Set([options.home, options.tmpDir, options.sharedTmpDir] + options.projectRoots))
-            SizeCache.shared.prepare(roots: roots)
+            await withCheckedContinuation { continuation in
+                DispatchQueue.global(qos: .utility).async {
+                    SizeCache.shared.prepare(roots: roots)
+                    continuation.resume()
+                }
+            }
         }
         defer {
             if cacheEnabled { SizeCache.shared.finishScan() }
         }
-        let state = await SystemState.capture()
+        let state = await captured
         let ctx = ScanContext(options: options, state: state, now: started)
         progress?(.started(rules: rules.count))
 
