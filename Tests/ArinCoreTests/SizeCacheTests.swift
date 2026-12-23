@@ -33,14 +33,15 @@ import Testing
     @Test func laterScanReusesSizesUntilSomethingInsideChanges() throws {
         let box = try Sandbox()
         defer { box.cleanup() }
-        let deep = try box.mkdir("home/tree/deep")
+        let deep = SizeCache.key(try box.mkdir("home/tree/deep"))
+        let home = SizeCache.key("\(box.root)/home")
         let tree = "\(box.root)/home/tree"
         #expect(scan(box, tree) == nil)
         #expect(scan(box, tree) == 1000)
-        #expect(scan(box, tree, after: Changes(paths: ["\(box.root)/home"], rescanDirs: [], lost: false)) == 1000)
+        #expect(scan(box, tree, after: Changes(paths: [home], rescanDirs: [], lost: false)) == 1000)
         for changes in [
             Changes(paths: [deep], rescanDirs: [], lost: false),
-            Changes(paths: ["\(box.root)/home"], rescanDirs: ["\(box.root)/home"], lost: false),
+            Changes(paths: [home], rescanDirs: [home], lost: false),
             Changes(paths: [], rescanDirs: [], lost: true),
             nil,
         ] {
@@ -52,7 +53,7 @@ import Testing
     @Test func changesReachPathsSpelledThroughASymlink() throws {
         let box = try Sandbox()
         defer { box.cleanup() }
-        let deep = try box.mkdir("home/real/tree/deep")
+        let deep = SizeCache.key(try box.mkdir("home/real/tree/deep"))
         try FileManager.default.createSymbolicLink(atPath: "\(box.root)/home/link", withDestinationPath: "\(box.root)/home/real")
         let tree = "\(box.root)/home/link/tree"
         #expect(scan(box, tree) == nil)
@@ -69,13 +70,20 @@ import Testing
         let handle = try #require(FileHandle(forWritingAtPath: file))
         try handle.write(contentsOf: Data("changed".utf8))
         try handle.close()
+        let deep = SizeCache.key("\(box.root)/home/tree/deep")
         var reported = false
         for _ in 0 ..< 50 where !reported {
             try await Task.sleep(for: .milliseconds(200))
             let changes = FSEventsJournal.changes(under: [box.root], since: since, until: FSEventsGetCurrentEventId(), timeout: 5)
-            reported = changes?.paths.contains("\(box.root)/home/tree/deep") == true
+            reported = changes?.paths.contains(deep) == true
         }
         #expect(reported)
+    }
+
+    @Test func aliasesShareTheSpellingTheJournalUses() throws {
+        #expect(SizeCache.key("/System/Volumes/Data/Users") == "/Users")
+        #expect(SizeCache.key("/USERS") == "/Users")
+        #expect(SizeCache.key("/var/folders") == "/private/var/folders")
     }
 
     @Test func replacedFolderIsMeasuredAgain() throws {

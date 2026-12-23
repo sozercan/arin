@@ -170,14 +170,19 @@ final class SizeCache: @unchecked Sendable {
     static func key(_ path: String) -> String {
         if !FileInfo.isSymlink(path), let resolved = resolve(path) { return resolved }
         let parent = (path as NSString).deletingLastPathComponent
-        guard let resolved = resolve(parent) else { return Guardrails.canonical(path) }
+        guard let resolved = resolve(parent) else { return journalSpelling(path) }
         return (resolved as NSString).appendingPathComponent((path as NSString).lastPathComponent)
     }
 
     private static func resolve(_ path: String) -> String? {
         guard let resolved = realpath(path, nil) else { return nil }
         defer { free(resolved) }
-        return String(cString: resolved)
+        return journalSpelling(String(cString: resolved))
+    }
+
+    static func journalSpelling(_ path: String) -> String {
+        let data = "/System/Volumes/Data/"
+        return Guardrails.canonical(path.hasPrefix(data) ? String(path.dropFirst(data.count - 1)) : path)
     }
 
     static func isCovered(_ path: String, by roots: [String]) -> Bool {
@@ -283,7 +288,7 @@ enum FSEventsJournal {
                 }
                 let raw = String(cString: ptrs[index])
                 let trimmed = raw.count > 1 && raw.hasSuffix("/") ? String(raw.dropLast()) : raw
-                let canonical = Guardrails.canonical(trimmed)
+                let canonical = SizeCache.journalSpelling(trimmed)
                 if flags & FSEventStreamEventFlags(kFSEventStreamEventFlagMustScanSubDirs) != 0 {
                     st.rescanDirs.append(canonical)
                 }
