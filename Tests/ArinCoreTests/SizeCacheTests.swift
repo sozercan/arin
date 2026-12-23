@@ -1,27 +1,23 @@
 @testable import ArinCore
+import CoreServices
 import Foundation
 import Testing
 
 @Suite struct SizeCacheTests {
-    func cache(_ box: Sandbox) -> SizeCache {
-        SizeCache(url: URL(fileURLWithPath: "\(box.root)/store/size-cache.json"))
+    typealias Changes = FSEventsJournal.Changes
+    static let quiet = Changes(paths: [], rescanDirs: [], lost: false)
+
+    func cache(_ box: Sandbox, _ changes: Changes? = quiet) -> SizeCache {
+        SizeCache(url: URL(fileURLWithPath: "\(box.root)/store/size-cache.json")) { _, _, _ in changes }
     }
 
-    func scan(_ box: Sandbox, _ path: String, bytes: Int64 = 1000) -> Int64? {
-        let cache = cache(box)
+    func scan(_ box: Sandbox, _ path: String, after changes: Changes? = quiet) -> Int64? {
+        let cache = cache(box, changes)
         cache.prepare(roots: ["\(box.root)/home"])
         defer { cache.finishScan() }
         let found = cache.lookup(path)
-        if found == nil { cache.store(bytes, for: cache.ticket(path)) }
+        if found == nil { cache.store(1000, for: cache.ticket(path)) }
         return found
-    }
-
-    func eventually(_ condition: () throws -> Bool) async throws -> Bool {
-        for _ in 0 ..< 50 {
-            if try condition() { return true }
-            try await Task.sleep(for: .milliseconds(200))
-        }
-        return false
     }
 
     @Test func changeInAFolderAffectsOnlyThatFolderAndItsParents() {
@@ -34,28 +30,52 @@ import Testing
         }
     }
 
-    @Test func laterScanReusesSizesUntilSomethingInsideChanges() async throws {
+    @Test func laterScanReusesSizesUntilSomethingInsideChanges() throws {
         let box = try Sandbox()
         defer { box.cleanup() }
-        _ = try box.write("home/tree/deep/file")
+        let deep = try box.mkdir("home/tree/deep")
         let tree = "\(box.root)/home/tree"
-        #expect(try await eventually { scan(box, tree) == 1000 })
-        _ = try box.write("home/sibling")
-        try await Task.sleep(for: .seconds(1))
+        #expect(scan(box, tree) == nil)
         #expect(scan(box, tree) == 1000)
-        _ = try box.write("home/tree/deep/file", "changed")
-        #expect(try await eventually { scan(box, tree) == nil })
+        #expect(scan(box, tree, after: Changes(paths: ["\(box.root)/home"], rescanDirs: [], lost: false)) == 1000)
+        for changes in [
+            Changes(paths: [deep], rescanDirs: [], lost: false),
+            Changes(paths: ["\(box.root)/home"], rescanDirs: ["\(box.root)/home"], lost: false),
+            Changes(paths: [], rescanDirs: [], lost: true),
+            nil,
+        ] {
+            #expect(scan(box, tree, after: changes) == nil)
+            #expect(scan(box, tree) == 1000)
+        }
     }
 
-    @Test func changesReachPathsSpelledThroughASymlink() async throws {
+    @Test func changesReachPathsSpelledThroughASymlink() throws {
         let box = try Sandbox()
         defer { box.cleanup() }
-        _ = try box.write("home/real/tree/deep/file")
+        let deep = try box.mkdir("home/real/tree/deep")
         try FileManager.default.createSymbolicLink(atPath: "\(box.root)/home/link", withDestinationPath: "\(box.root)/home/real")
         let tree = "\(box.root)/home/link/tree"
-        #expect(try await eventually { scan(box, tree) == 1000 })
-        _ = try box.write("home/real/tree/deep/file", "changed")
-        #expect(try await eventually { scan(box, tree) == nil })
+        #expect(scan(box, tree) == nil)
+        #expect(scan(box, tree) == 1000)
+        #expect(scan(box, tree, after: Changes(paths: [deep], rescanDirs: [], lost: false)) == nil)
+    }
+
+    @Test func journalReportsTheFolderWhoseFileChanged() async throws {
+        let box = try Sandbox()
+        defer { box.cleanup() }
+        let file = try box.write("home/tree/deep/file")
+        let since = FSEventsGetCurrentEventId()
+        try await Task.sleep(for: .seconds(1))
+        let handle = try #require(FileHandle(forWritingAtPath: file))
+        try handle.write(contentsOf: Data("changed".utf8))
+        try handle.close()
+        var reported = false
+        for _ in 0 ..< 50 where !reported {
+            try await Task.sleep(for: .milliseconds(200))
+            let changes = FSEventsJournal.changes(under: [box.root], since: since, until: FSEventsGetCurrentEventId(), timeout: 5)
+            reported = changes?.paths.contains("\(box.root)/home/tree/deep") == true
+        }
+        #expect(reported)
     }
 
     @Test func replacedFolderIsMeasuredAgain() throws {
@@ -109,7 +129,7 @@ import Testing
         #expect(cache.ticket(box.root) != nil)
     }
 
-    @Test func anotherJournalOrALongGapStartsOver() async throws {
+    @Test func anotherJournalOrALongGapStartsOver() throws {
         let box = try Sandbox()
         defer { box.cleanup() }
         let tree = try box.mkdir("home/tree")
@@ -119,10 +139,11 @@ import Testing
             change(&state)
             try ArinStore.write(ArinStore.encoder.encode(state), to: url)
         }
-        #expect(try await eventually { scan(box, tree) == 1000 })
+        #expect(scan(box, tree) == nil)
+        #expect(scan(box, tree) == 1000)
         try rewrite { $0.journalID = "another" }
         #expect(scan(box, tree) == nil)
-        #expect(try await eventually { scan(box, tree) == 1000 })
+        #expect(scan(box, tree) == 1000)
         try rewrite { $0.eventID -= min($0.eventID - 1, SizeCache.longestReplay + 1) }
         #expect(scan(box, tree) == nil)
     }

@@ -9,6 +9,7 @@ Arin saves folder sizes and replays the FSEvents journal at the next scan to dro
 ## Decision
 
 - An event drops the sizes of the folder it names and of the folders that contain it. It drops everything below only when FSEvents asks for a rescan of the subtree.
+- The replay asks for full history (`kFSEventStreamCreateFlagFullHistory`). Without it FSEvents can skip events stored near the checkpoint, and a replay on one Mac left out up to 345 folders. The overlap can measure a few unchanged folders again.
 - Replacing a folder raises an event on its parent only. Each saved size therefore records the item's device, inode and change time, read before measuring, and is used only while they still match.
 - Events use real paths. Saved sizes are keyed by the resolved path, so a symlinked or differently cased project root still receives its events.
 - Only items on the home volume are cached. A network share has no journal of edits made on the server, and an external drive edited on another Mac can return with event IDs older than the checkpoint. A different journal ID means the history can't be trusted, so every size is dropped.

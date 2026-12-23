@@ -39,7 +39,10 @@ final class SizeCache: @unchecked Sendable {
     static let longestReplay: UInt64 = 750_000
     static let shared = SizeCache(url: ArinStore.directory.appendingPathComponent("size-cache.json"))
 
+    typealias Replay = @Sendable (_ roots: [String], _ since: UInt64, _ until: UInt64) -> FSEventsJournal.Changes?
+
     private let url: URL
+    private let replay: Replay
     private let lock = NSLock()
     private var entries: [String: Entry] = [:]
     private var watchedRoots: [String] = []
@@ -50,8 +53,9 @@ final class SizeCache: @unchecked Sendable {
     private var dirty = false
     private var activeScans = 0
 
-    init(url: URL) {
+    init(url: URL, replay: @escaping Replay = { FSEventsJournal.changes(under: $0, since: $1, until: $2, timeout: 5) }) {
         self.url = url
+        self.replay = replay
     }
 
     func prepare(roots: [String]) {
@@ -75,7 +79,7 @@ final class SizeCache: @unchecked Sendable {
     private func unchangedEntries(roots: [String], journal: String, until nowID: UInt64) -> [String: Entry] {
         guard let saved = loadFromDisk(), !saved.entries.isEmpty, saved.journalID == journal,
               saved.eventID > 0, saved.eventID <= nowID, nowID - saved.eventID <= Self.longestReplay,
-              let changes = FSEventsJournal.changes(under: roots, since: saved.eventID, until: nowID, timeout: 5),
+              let changes = replay(roots, saved.eventID, nowID),
               !changes.lost
         else { return [:] }
         let changed = ChangedPaths(changes.paths, subtrees: changes.rescanDirs)
@@ -288,7 +292,7 @@ enum FSEventsJournal {
         }
 
         let cfPaths = existing as CFArray
-        let flags = FSEventStreamCreateFlags(kFSEventStreamCreateFlagNoDefer)
+        let flags = FSEventStreamCreateFlags(kFSEventStreamCreateFlagNoDefer | kFSEventStreamCreateFlagFullHistory)
         guard let stream = FSEventStreamCreate(
             kCFAllocatorDefault,
             callback,
