@@ -15,10 +15,10 @@ public enum Size {
 
     static func measure(_ path: String, deadline: Date, useCache: Bool = true) async -> Int64? {
         if useCache, let cached = SizeCache.shared.lookup(path) { return cached }
-        let identity = useCache ? SizeCache.Identity(path) : nil
+        let ticket = useCache ? SizeCache.shared.ticket(path) : nil
         let result = await walk(path, depth: 0, deadline: deadline)?[path]
-        if useCache, let result, !result.hasExternalSharedData {
-            SizeCache.shared.store(path, bytes: result.bytes, identity: identity)
+        if let result, !result.hasExternalSharedData {
+            SizeCache.shared.store(result.bytes, for: ticket)
         }
         return result?.bytes
     }

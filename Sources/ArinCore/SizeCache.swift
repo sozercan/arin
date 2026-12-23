@@ -23,9 +23,15 @@ final class SizeCache: @unchecked Sendable {
         var identity: Identity
     }
 
+    struct Ticket {
+        fileprivate var key: String
+        fileprivate var identity: Identity
+        fileprivate var generation: Int
+    }
+
     struct State: Codable {
         var eventID: UInt64
-        var journalIDs: Set<String>
+        var journalID: String
         var entries: [String: Entry]
         var updatedAt: Date
     }
@@ -37,7 +43,9 @@ final class SizeCache: @unchecked Sendable {
     private let lock = NSLock()
     private var entries: [String: Entry] = [:]
     private var watchedRoots: [String] = []
-    private var journalIDs: Set<String> = []
+    private var volume: Int32?
+    private var journalID = ""
+    private var generation = 0
     private var eventID: UInt64 = 0
     private var dirty = false
     private var activeScans = 0
@@ -47,24 +55,25 @@ final class SizeCache: @unchecked Sendable {
     }
 
     func prepare(roots: [String]) {
-        let journals = Dictionary(roots.map { (Self.key($0), FSEventsJournal.id(of: $0)) }, uniquingKeysWith: { first, _ in first })
-            .compactMapValues { $0 }
+        let device = Identity(NSHomeDirectory())?.device
+        let journal = device.flatMap(FSEventsJournal.id)
+        let watched = journal == nil ? [] : Set(roots.map(Self.key)).filter { Identity($0)?.device == device }
         let nowID = FSEventsGetCurrentEventId()
-        let kept = unchangedEntries(journals: journals, until: nowID)
+        let kept = journal.map { unchangedEntries(roots: Array(watched), journal: $0, until: nowID) } ?? [:]
         lock.withLock {
             entries = kept
-            watchedRoots = Array(journals.keys)
-            journalIDs = Set(journals.values)
+            watchedRoots = Array(watched)
+            volume = device
+            journalID = journal ?? ""
+            generation += 1
             eventID = nowID
             activeScans += 1
             dirty = nowID > 0
         }
     }
 
-    private func unchangedEntries(journals: [String: String], until nowID: UInt64) -> [String: Entry] {
-        let roots = Array(journals.keys)
-        guard let saved = loadFromDisk(), !saved.entries.isEmpty,
-              Set(journals.values).isSubset(of: saved.journalIDs),
+    private func unchangedEntries(roots: [String], journal: String, until nowID: UInt64) -> [String: Entry] {
+        guard let saved = loadFromDisk(), !saved.entries.isEmpty, saved.journalID == journal,
               saved.eventID > 0, saved.eventID <= nowID, nowID - saved.eventID <= Self.longestReplay,
               let changes = FSEventsJournal.changes(under: roots, since: saved.eventID, until: nowID, timeout: 5),
               !changes.lost
@@ -90,14 +99,22 @@ final class SizeCache: @unchecked Sendable {
         return entry.bytes
     }
 
-    func store(_ path: String, bytes: Int64, identity: Identity?) {
-        guard let identity else { return }
+    func ticket(_ path: String) -> Ticket? {
         let key = Self.key(path)
-        let entry = Entry(bytes: bytes, identity: identity)
+        guard let identity = Identity(path) else { return nil }
+        return lock.withLock {
+            guard activeScans > 0, identity.device == volume, Self.isCovered(key, by: watchedRoots) else { return nil }
+            return Ticket(key: key, identity: identity, generation: generation)
+        }
+    }
+
+    func store(_ bytes: Int64, for ticket: Ticket?) {
+        guard let ticket else { return }
+        let entry = Entry(bytes: bytes, identity: ticket.identity)
         lock.withLock {
-            guard activeScans > 0, Self.isCovered(key, by: watchedRoots) else { return }
-            if entries[key] != entry {
-                entries[key] = entry
+            guard activeScans > 0, ticket.generation == generation else { return }
+            if entries[ticket.key] != entry {
+                entries[ticket.key] = entry
                 dirty = true
             }
         }
@@ -132,7 +149,7 @@ final class SizeCache: @unchecked Sendable {
         let snapshot: State? = lock.withLock {
             guard activeScans > 0, dirty else { return nil }
             dirty = false
-            return State(eventID: eventID, journalIDs: journalIDs, entries: entries, updatedAt: Date())
+            return State(eventID: eventID, journalID: journalID, entries: entries, updatedAt: Date())
         }
         guard let snapshot else { return }
         writeSnapshot(snapshot)
@@ -215,9 +232,8 @@ enum FSEventsJournal {
         }
     }
 
-    static func id(of root: String) -> String? {
-        var info = stat()
-        guard stat(root, &info) == 0, let uuid = FSEventsCopyUUIDForDevice(info.st_dev) else { return nil }
+    static func id(of device: Int32) -> String? {
+        guard let uuid = FSEventsCopyUUIDForDevice(device) else { return nil }
         return CFUUIDCreateString(nil, uuid) as String
     }
 

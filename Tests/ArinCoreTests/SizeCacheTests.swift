@@ -12,7 +12,7 @@ import Testing
         cache.prepare(roots: ["\(box.root)/home"])
         defer { cache.finishScan() }
         let found = cache.lookup(path)
-        if found == nil { cache.store(path, bytes: bytes, identity: SizeCache.Identity(path)) }
+        if found == nil { cache.store(bytes, for: cache.ticket(path)) }
         return found
     }
 
@@ -65,11 +65,35 @@ import Testing
         let cache = cache(box)
         cache.prepare(roots: ["\(box.root)/home"])
         defer { cache.finishScan() }
-        cache.store(tree, bytes: 1000, identity: SizeCache.Identity(tree))
+        cache.store(1000, for: cache.ticket(tree))
         #expect(cache.lookup(tree) == 1000)
         try FileManager.default.moveItem(atPath: "\(box.root)/home/parent", toPath: "\(box.root)/home/old")
         _ = try box.mkdir("home/parent/tree")
         #expect(cache.lookup(tree) == nil)
+    }
+
+    @Test func measurementStartedBeforeANewerScanIsNotSaved() throws {
+        let box = try Sandbox()
+        defer { box.cleanup() }
+        let tree = try box.mkdir("home/tree")
+        let cache = cache(box)
+        cache.prepare(roots: ["\(box.root)/home"])
+        let older = cache.ticket(tree)
+        cache.prepare(roots: ["\(box.root)/home"])
+        cache.store(1000, for: older)
+        #expect(cache.lookup(tree) == nil)
+        cache.store(2000, for: cache.ticket(tree))
+        #expect(cache.lookup(tree) == 2000)
+    }
+
+    @Test func otherVolumesAreNotCached() throws {
+        let box = try Sandbox()
+        defer { box.cleanup() }
+        let cache = cache(box)
+        cache.prepare(roots: ["/dev", box.root])
+        defer { cache.finishScan() }
+        #expect(cache.ticket("/dev/fd") == nil)
+        #expect(cache.ticket(box.root) != nil)
     }
 
     @Test func anotherJournalOrALongGapStartsOver() async throws {
@@ -83,7 +107,7 @@ import Testing
             try ArinStore.write(ArinStore.encoder.encode(state), to: url)
         }
         #expect(try await eventually { scan(box, tree) == 1000 })
-        try rewrite { $0.journalIDs = ["another"] }
+        try rewrite { $0.journalID = "another" }
         #expect(scan(box, tree) == nil)
         #expect(try await eventually { scan(box, tree) == 1000 })
         try rewrite { $0.eventID -= min($0.eventID - 1, SizeCache.longestReplay + 1) }
