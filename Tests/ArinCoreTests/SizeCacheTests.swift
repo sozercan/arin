@@ -86,6 +86,19 @@ import Testing
         #expect(cache.lookup(tree) == 2000)
     }
 
+    @Test func symlinkedRootWatchesItsTarget() throws {
+        let box = try Sandbox()
+        defer { box.cleanup() }
+        let tree = try box.mkdir("elsewhere/tree")
+        let link = "\(box.root)/projects"
+        try FileManager.default.createSymbolicLink(atPath: link, withDestinationPath: "\(box.root)/elsewhere")
+        let cache = cache(box)
+        cache.prepare(roots: [link])
+        defer { cache.finishScan() }
+        cache.store(1000, for: cache.ticket("\(link)/tree"))
+        #expect(cache.lookup(tree) == 1000)
+    }
+
     @Test func otherVolumesAreNotCached() throws {
         let box = try Sandbox()
         defer { box.cleanup() }

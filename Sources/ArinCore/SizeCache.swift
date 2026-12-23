@@ -57,7 +57,7 @@ final class SizeCache: @unchecked Sendable {
     func prepare(roots: [String]) {
         let device = Identity(NSHomeDirectory())?.device
         let journal = device.flatMap(FSEventsJournal.id)
-        let watched = journal == nil ? [] : Set(roots.map(Self.key)).filter { Identity($0)?.device == device }
+        let watched = journal == nil ? [] : Set(roots.compactMap(Self.resolve)).filter { Identity($0)?.device == device }
         let nowID = FSEventsGetCurrentEventId()
         let kept = journal.map { unchangedEntries(roots: Array(watched), journal: $0, until: nowID) } ?? [:]
         lock.withLock {
