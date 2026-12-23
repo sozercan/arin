@@ -41,7 +41,7 @@ final class TreeWalk: PooledWalk, @unchecked Sendable {
     }
 
     func start() {
-        TreeWalkPool.shared.push([WalkItem(walk: self, path: root, node: nil, depth: 0)])
+        TreeWalkPool.shared.push([WalkItem(walk: self, path: root, depth: 0)])
     }
 
     fileprivate func visit(_ item: WalkItem, buffer: inout [UInt64]) -> [WalkItem] {
@@ -123,11 +123,13 @@ final class PathSearch: PooledWalk, @unchecked Sendable {
     }
 
     static func run(_ root: String, timeout: TimeInterval, decide: @escaping Decide) async -> [String] {
+        let step = decide((root as NSString).lastPathComponent, true, 0)
+        guard step.contains(.descend) else { return step.contains(.report) ? [root] : [] }
         let search = PathSearch(timeout: timeout, decide: decide)
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 search.continuation = continuation
-                TreeWalkPool.shared.push([WalkItem(walk: search, path: root, node: nil, depth: 0)])
+                TreeWalkPool.shared.push([WalkItem(walk: search, path: root, depth: 0)])
             }
         } onCancel: {
             search.cancelled.set()
@@ -143,7 +145,7 @@ final class PathSearch: PooledWalk, @unchecked Sendable {
                 let step = decide(name, isDirectory, item.depth + 1)
                 if step.contains(.report) { matches.append(prefix + name) }
                 if isDirectory, step.contains(.descend) {
-                    items.append(WalkItem(walk: self, path: prefix + name, node: nil, depth: item.depth + 1))
+                    items.append(WalkItem(walk: self, path: prefix + name, depth: item.depth + 1))
                 }
             }
         }
@@ -163,13 +165,14 @@ private final class TreeWalkPool: @unchecked Sendable {
     private let limit = min(8, ProcessInfo.processInfo.activeProcessorCount)
     private let queue = DispatchQueue(label: "com.sertacozercan.Arin.tree-walk", qos: .utility, attributes: .concurrent)
     private let lock = NSLock()
-    private var stack: [WalkItem] = []
+    private var searches: [WalkItem] = []
+    private var sizes: [WalkItem] = []
     private var workers = 0
 
     func push(_ items: [WalkItem]) {
         guard !items.isEmpty else { return }
         let added = lock.withLock {
-            stack += items
+            if items[0].walk is PathSearch { searches += items } else { sizes += items }
             let added = min(limit - workers, items.count)
             workers += added
             return added
@@ -184,7 +187,7 @@ private final class TreeWalkPool: @unchecked Sendable {
 
     private func next() -> WalkItem? {
         lock.withLock {
-            if let item = stack.popLast() { return item }
+            if let item = searches.popLast() ?? sizes.popLast() { return item }
             workers -= 1
             return nil
         }

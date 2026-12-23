@@ -84,6 +84,8 @@ import Testing
         #expect(found.map { String($0.dropFirst(root.count + 1)) } == [
             "1/2/3/4/5/6/7/bin", "outside/bin", "p/.cache/CACHEDIR.TAG", "p/build", "p/build/target", "p/node_modules",
         ])
+        #expect(await ProjectArtifactRule.search("\(root)/p/Library").isEmpty)
+        #expect(await WorktreeRule.repositories(roots: ["\(root)/p/node_modules"]).isEmpty)
     }
 
     @Test func repositorySearchFindsCheckoutsWithinFiveLevels() async throws {
