@@ -6,14 +6,11 @@ enum DiskUsage {
         var bytes: Int64
         var allocated: Int64
         var hasExternalSharedData: Bool
+        var isReusable: Bool
     }
 
-    static func measureTree(_ path: String, depth: Int = 0, excluding: Set<String> = [], deadline: Date, cancelled: CancelFlag) async -> [String: Measurement]? {
-        await withCheckedContinuation { continuation in
-            TreeWalk(root: path, maxDepth: depth, excluding: excluding, deadline: deadline, cancelled: cancelled) {
-                continuation.resume(returning: $0)
-            }.start()
-        }
+    static func measureTree(_ path: String, depth: Int = 0, excluding: Set<String> = [], deadline: Date) async -> [String: Measurement]? {
+        await TreeWalk.run(path, maxDepth: depth, excluding: excluding, deadline: deadline)
     }
 
     static let bulkBufferWords = 32 * 1024
@@ -49,6 +46,7 @@ enum DiskUsage {
     struct Listing {
         var files: [FileSize] = []
         var subdirs: [(path: String, size: FileSize)] = []
+        var isComplete = true
     }
 
     static func readDirectory(_ dir: String, buffer: inout [UInt64], stopped: () -> Bool) -> Listing? {
@@ -233,7 +231,10 @@ enum DiskUsage {
     }
 
     private static func addFallbackEntry(_ path: String, to listing: inout Listing) {
-        guard let (size, isDirectory) = entry(path) else { return }
+        guard let (size, isDirectory) = entry(path) else {
+            if errno != ENOENT { listing.isComplete = false }
+            return
+        }
         if isDirectory { listing.subdirs.append((path, size)) } else { listing.files.append(size) }
     }
 
@@ -247,7 +248,7 @@ enum DiskUsage {
         }
     }
 
-    static func names(in dir: String) -> [(name: String, isDirectory: Bool)] {
+    static func names(in dir: String, stopped: () -> Bool) -> [(name: String, isDirectory: Bool)]? {
         let fd = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { return [] }
         guard let handle = fdopendir(fd) else {
@@ -257,6 +258,7 @@ enum DiskUsage {
         defer { closedir(handle) }
         var result: [(String, Bool)] = []
         while let entry = readdir(handle) {
+            if result.count % 2048 == 2047, stopped() { return nil }
             let length = Int(entry.pointee.d_namlen)
             let name = withUnsafeBytes(of: entry.pointee.d_name) { String(decoding: $0.prefix(length), as: UTF8.self) }
             if name == "." || name == ".." { continue }
@@ -272,11 +274,16 @@ enum DiskUsage {
 
     private static func readDirectoryFallback(_ dir: String, stopped: () -> Bool) -> Listing? {
         var listing = Listing()
-        guard let handle = opendir(dir) else { return listing }
+        guard let handle = opendir(dir) else {
+            listing.isComplete = errno == ENOENT
+            return listing
+        }
         defer { closedir(handle) }
         let prefix = dir == "/" ? "/" : dir + "/"
         var visited = 0
-        while let entry = readdir(handle) {
+        while true {
+            errno = 0
+            guard let entry = readdir(handle) else { break }
             visited += 1
             if visited % 2048 == 0, stopped() { return nil }
             let length = Int(entry.pointee.d_namlen)
@@ -284,6 +291,7 @@ enum DiskUsage {
             if name == "." || name == ".." { continue }
             addFallbackEntry(prefix + name, to: &listing)
         }
+        if errno != 0 { listing.isComplete = false }
         return listing
     }
 
@@ -325,6 +333,7 @@ enum DiskUsage {
     }
 
     struct Tally {
+        var isReusable = true
         private struct Link {
             var file: FileSize
             var found: UInt32
@@ -349,6 +358,7 @@ enum DiskUsage {
         mutating func merge(_ other: Tally) {
             bytes += other.bytes
             allocated += other.allocated
+            isReusable = isReusable && other.isReusable
             for (inode, link) in other.links { addLink(link, inode) }
             for (family, clones) in other.families { addClones(clones, family) }
         }
@@ -367,7 +377,7 @@ enum DiskUsage {
             for clones in whole.families.values {
                 if clones.found >= clones.expected { whole.bytes += clones.shared } else { partial = true }
             }
-            return Measurement(bytes: whole.bytes, allocated: whole.allocated, hasExternalSharedData: partial)
+            return Measurement(bytes: whole.bytes, allocated: whole.allocated, hasExternalSharedData: partial, isReusable: isReusable)
         }
 
         private mutating func count(_ file: FileSize) {

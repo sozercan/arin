@@ -42,6 +42,7 @@ final class SizeCache: @unchecked Sendable {
     typealias Replay = @Sendable (_ roots: [String], _ since: UInt64, _ until: UInt64) -> FSEventsJournal.Changes?
 
     private let url: URL
+    private let currentEventID: @Sendable () -> UInt64
     private let replay: Replay
     private let lock = NSLock()
     private var entries: [String: Entry] = [:]
@@ -53,8 +54,13 @@ final class SizeCache: @unchecked Sendable {
     private var dirty = false
     private var activeScans = 0
 
-    init(url: URL, replay: @escaping Replay = { FSEventsJournal.changes(under: $0, since: $1, until: $2, timeout: 5) }) {
+    init(
+        url: URL,
+        currentEventID: @escaping @Sendable () -> UInt64 = { FSEventsGetCurrentEventId() },
+        replay: @escaping Replay = { FSEventsJournal.changes(under: $0, since: $1, until: $2, timeout: 5) }
+    ) {
         self.url = url
+        self.currentEventID = currentEventID
         self.replay = replay
     }
 
@@ -62,7 +68,7 @@ final class SizeCache: @unchecked Sendable {
         let device = Identity(NSHomeDirectory())?.device
         let journal = device.flatMap(FSEventsJournal.id)
         let watched = journal == nil ? [] : Set(roots.compactMap(Self.resolve)).filter { Identity($0)?.device == device }
-        let nowID = FSEventsGetCurrentEventId()
+        let nowID = currentEventID()
         let kept = journal.map { unchangedEntries(roots: Array(watched), journal: $0, until: nowID) } ?? [:]
         lock.withLock {
             entries = kept

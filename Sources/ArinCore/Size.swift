@@ -16,24 +16,15 @@ public enum Size {
     static func measure(_ path: String, deadline: Date, useCache: Bool = true) async -> Int64? {
         if useCache, let cached = SizeCache.shared.lookup(path) { return cached }
         let ticket = useCache ? SizeCache.shared.ticket(path) : nil
-        let result = await walk(path, depth: 0, deadline: deadline)?[path]
-        if let result, !result.hasExternalSharedData {
+        let result = await DiskUsage.measureTree(path, deadline: deadline)?[path]
+        if let result, result.isReusable, !result.hasExternalSharedData {
             SizeCache.shared.store(result.bytes, for: ticket)
         }
         return result?.bytes
     }
 
     static func tree(_ path: String, depth: Int, excluding: Set<String> = [], timeout: TimeInterval) async -> [String: DiskUsage.Measurement] {
-        await walk(path, depth: depth, excluding: excluding, deadline: Date().addingTimeInterval(timeout)) ?? [:]
-    }
-
-    private static func walk(_ path: String, depth: Int, excluding: Set<String> = [], deadline: Date) async -> [String: DiskUsage.Measurement]? {
-        let flag = CancelFlag()
-        return await withTaskCancellationHandler {
-            await DiskUsage.measureTree(path, depth: depth, excluding: excluding, deadline: deadline, cancelled: flag)
-        } onCancel: {
-            flag.set()
-        }
+        await DiskUsage.measureTree(path, depth: depth, excluding: excluding, deadline: Date().addingTimeInterval(timeout)) ?? [:]
     }
 
     public static func allocated(_ path: String, timeout: TimeInterval = 180, useCache: Bool = true) async -> Int64 {

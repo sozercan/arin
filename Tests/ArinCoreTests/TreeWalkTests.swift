@@ -61,13 +61,106 @@ import Testing
         defer { box.cleanup() }
         _ = try box.write("tree/a/blob")
         let root = "\(box.root)/tree"
-        let cancelled = CancelFlag()
-        cancelled.set()
         let later = Date().addingTimeInterval(60)
-        #expect(await DiskUsage.measureTree(root, deadline: later, cancelled: cancelled) == nil)
-        #expect(await DiskUsage.measureTree(root, deadline: .distantPast, cancelled: CancelFlag()) == nil)
-        #expect(await DiskUsage.measureTree("\(root)/missing", deadline: later, cancelled: CancelFlag()) == nil)
+        let cancelled = Task {
+            while !Task.isCancelled { await Task.yield() }
+            return await DiskUsage.measureTree(root, deadline: later)
+        }
+        cancelled.cancel()
+        #expect(await cancelled.value == nil)
+        #expect(await DiskUsage.measureTree(root, deadline: .distantPast) == nil)
+        #expect(await DiskUsage.measureTree("\(root)/missing", deadline: later) == nil)
         #expect(await Task { await Size.allocated(root) }.value > 0)
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [true, false])
+    func stuckFolderReleasesItsCallerAndItsSlot(cancel: Bool) async throws {
+        let box = try Sandbox()
+        defer { box.cleanup() }
+        _ = try box.write("stuck/before/file")
+        _ = try box.mkdir("other/.git")
+        let pool = TreeWalkPool(limit: 1)
+        let (entered, release) = (DispatchSemaphore(value: 0), DispatchSemaphore(value: 0))
+        defer { release.signal() }
+        let stuck = Task {
+            await PathSearch.run("\(box.root)/stuck", timeout: cancel ? 600 : 3, pool: pool) { name, isDirectory, _ in
+                if name == "file" {
+                    entered.signal()
+                    release.wait()
+                }
+                return isDirectory ? [.report, .descend] : .report
+            }
+        }
+        try #require(await wait(for: entered))
+        if cancel { stuck.cancel() }
+        #expect(await stuck.value == ["\(box.root)/stuck/before"])
+        let sizes = await TreeWalk.run("\(box.root)/other", maxDepth: 1, excluding: [], deadline: Date().addingTimeInterval(30), pool: pool)
+        #expect(sizes?.count == 2)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func smallSearchDoesNotWaitForAWideOne() async throws {
+        let box = try Sandbox()
+        defer { box.cleanup() }
+        for index in 0 ..< 200 { _ = try box.mkdir("wide/\(index)/leaf") }
+        _ = try box.mkdir("small/1/2/3")
+        let pool = TreeWalkPool(limit: 1)
+        let order = Order()
+        let entered = DispatchSemaphore(value: 0)
+        let small = "\(box.root)/small"
+        async let wide = PathSearch.run("\(box.root)/wide", timeout: 60, pool: pool) { name, _, depth in
+            if depth == 1 { entered.signal() }
+            while depth == 1, pool.waitingWalks == 0 { usleep(1000) }
+            if name == "leaf" { order.add("wide") }
+            return .descend
+        }
+        try #require(await wait(for: entered))
+        async let narrow = PathSearch.run(small, timeout: 60, pool: pool) { name, _, _ in
+            if name == "3" { order.add("small") }
+            return .descend
+        }
+        _ = await (wide, narrow)
+        #expect(order.names.count == 201)
+        #expect(try #require(order.names.firstIndex(of: "small")) < 10)
+    }
+
+    func wait(for semaphore: DispatchSemaphore) async -> Bool {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global().async {
+                continuation.resume(returning: semaphore.wait(timeout: .now() + 20) == .success)
+            }
+        }
+    }
+
+    final class Order: @unchecked Sendable {
+        private let lock = NSLock()
+        private var added: [String] = []
+        var names: [String] { lock.withLock { added } }
+        func add(_ name: String) { lock.withLock { added.append(name) } }
+    }
+
+    @Test func unreadableFolderIsNotReusable() async throws {
+        let box = try Sandbox()
+        defer { box.cleanup() }
+        _ = try box.write("tree/open/blob")
+        let locked = try box.mkdir("tree/locked")
+        #expect(chmod(locked, 0) == 0)
+        defer { chmod(locked, 0o755) }
+        let root = "\(box.root)/tree"
+        let sizes = await Size.tree(root, depth: 1, timeout: 60)
+        #expect(sizes[root]?.isReusable == false)
+        #expect(sizes[locked]?.isReusable == false)
+        #expect(sizes["\(root)/open"]?.isReusable == true)
+    }
+
+    @Test func rootsLoseExtraSeparators() async throws {
+        let box = try Sandbox()
+        defer { box.cleanup() }
+        _ = try box.mkdir("projects/app/node_modules")
+        let options = ScanOptions(home: box.root, projectRoots: ["\(box.root)//projects/"])
+        #expect(options.projectRoots == ["\(box.root)/projects"])
+        #expect(await ProjectArtifactRule.search("\(box.root)/projects/") == ["\(box.root)/projects/app/node_modules"])
+        #expect(ScanOptions.uniqueDirectories(["/"]) == ["/"])
     }
 
     @Test func projectSearchPrunesAndStopsAtItsDepth() async throws {

@@ -8,11 +8,16 @@ import Testing
     static let quiet = Changes(paths: [], rescanDirs: [], lost: false)
 
     func cache(_ box: Sandbox, _ changes: Changes? = quiet) -> SizeCache {
-        SizeCache(url: URL(fileURLWithPath: "\(box.root)/store/size-cache.json")) { _, _, _ in changes }
+        cache(box, eventID: 1_000_000, changes)
     }
 
-    func scan(_ box: Sandbox, _ path: String, after changes: Changes? = quiet) -> Int64? {
-        let cache = cache(box, changes)
+    func cache(_ box: Sandbox, eventID: UInt64, _ changes: Changes? = quiet) -> SizeCache {
+        let url = URL(fileURLWithPath: "\(box.root)/store/size-cache.json")
+        return SizeCache(url: url, currentEventID: { eventID }, replay: { _, _, _ in changes })
+    }
+
+    func scan(_ box: Sandbox, _ path: String, eventID: UInt64 = 1_000_000, after changes: Changes? = quiet) -> Int64? {
+        let cache = cache(box, eventID: eventID, changes)
         cache.prepare(roots: ["\(box.root)/home"])
         defer { cache.finishScan() }
         let found = cache.lookup(path)
@@ -82,7 +87,9 @@ import Testing
 
     @Test func aliasesShareTheSpellingTheJournalUses() throws {
         #expect(SizeCache.key("/System/Volumes/Data/Users") == "/Users")
-        #expect(SizeCache.key("/USERS") == "/Users")
+        if let upper = SizeCache.Identity("/USERS"), upper == SizeCache.Identity("/Users") {
+            #expect(SizeCache.key("/USERS") == "/Users")
+        }
         #expect(SizeCache.key("/var/folders") == "/private/var/folders")
     }
 
@@ -152,7 +159,9 @@ import Testing
         try rewrite { $0.journalID = "another" }
         #expect(scan(box, tree) == nil)
         #expect(scan(box, tree) == 1000)
-        try rewrite { $0.eventID -= min($0.eventID - 1, SizeCache.longestReplay + 1) }
-        #expect(scan(box, tree) == nil)
+        let edge = 1_000_000 + SizeCache.longestReplay
+        #expect(scan(box, tree, eventID: edge) == 1000)
+        #expect(scan(box, tree, eventID: edge + SizeCache.longestReplay + 1) == nil)
+        #expect(scan(box, tree, eventID: 5) == nil)
     }
 }

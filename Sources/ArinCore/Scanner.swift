@@ -53,7 +53,8 @@ public struct ScanOptions: Sendable {
         for path in paths {
             var info = stat()
             guard stat(path, &info) == 0, seen.insert("\(info.st_dev):\(info.st_ino)").inserted else { continue }
-            result.append(path)
+            let joined = path.split(separator: "/").joined(separator: "/")
+            result.append(path.hasPrefix("/") ? "/" + joined : joined)
         }
         let real = result.map { (URL(fileURLWithPath: $0).resolvingSymlinksInPath().path.lowercased(), $0) }
         return real.filter { path, _ in
