@@ -2,45 +2,21 @@ import Darwin
 import Foundation
 
 enum DiskUsage {
-    struct Measurement {
+    struct Measurement: Equatable, Sendable {
         var bytes: Int64
+        var allocated: Int64
         var hasExternalSharedData: Bool
     }
 
-    static func measure(_ path: String, deadline: Date, cancelled: CancelFlag) -> Int64? {
-        measureDetailed(path, deadline: deadline, cancelled: cancelled)?.bytes
+    static func measureTree(_ path: String, depth: Int = 0, excluding: Set<String> = [], deadline: Date, cancelled: CancelFlag) async -> [String: Measurement]? {
+        await withCheckedContinuation { continuation in
+            TreeWalk(root: path, maxDepth: depth, excluding: excluding, deadline: deadline, cancelled: cancelled) {
+                continuation.resume(returning: $0)
+            }.start()
+        }
     }
 
-    static func measureDetailed(_ path: String, deadline: Date, cancelled: CancelFlag) -> Measurement? {
-        var st = stat()
-        guard lstat(path, &st) == 0 else { return nil }
-        var tally = Tally()
-        var visited = 0
-        if (st.st_mode & S_IFMT) != S_IFDIR {
-            if (st.st_mode & S_IFMT) == S_IFREG {
-                tally.add(file(path, stat: st))
-            } else {
-                tally.add(FileSize(stat: st))
-            }
-            return Measurement(bytes: tally.sum, hasExternalSharedData: tally.hasExternalSharedData)
-        }
-        tally.add(FileSize(stat: st))
-        var buffer = [UInt64](repeating: 0, count: bulkBufferWords)
-        guard walkDirectory(
-            path,
-            rootDevice: UInt64(bitPattern: Int64(st.st_dev)),
-            deadline: deadline,
-            cancelled: cancelled,
-            visited: &visited,
-            tally: &tally,
-            buffer: &buffer
-        ) else {
-            return nil
-        }
-        return Measurement(bytes: tally.sum, hasExternalSharedData: tally.hasExternalSharedData)
-    }
-
-    private static let bulkBufferWords = 32 * 1024
+    static let bulkBufferWords = 32 * 1024
     private static let attrBitMapCount = UInt16(ATTR_BIT_MAP_COUNT)
     private static let commonReturnedAttrs = UInt32(ATTR_CMN_RETURNED_ATTRS)
     private static let commonName = UInt32(ATTR_CMN_NAME)
@@ -70,53 +46,21 @@ enum DiskUsage {
     private static let mayShareBlocks = UInt64(EF_MAY_SHARE_BLOCKS)
     private static let dirMountPoint = UInt32(DIR_MNTSTATUS_MNTPOINT)
 
-    private static func walkDirectory(
-        _ dir: String,
-        rootDevice: UInt64,
-        deadline: Date,
-        cancelled: CancelFlag,
-        visited: inout Int,
-        tally: inout Tally,
-        buffer: inout [UInt64]
-    ) -> Bool {
-        var stack: [String] = [dir]
-        while let current = stack.popLast() {
-            visited += 1
-            if visited % 2048 == 0, cancelled.isSet || Date() > deadline { return false }
-            if let result = readDirectoryBulk(
-                current,
-                deadline: deadline,
-                cancelled: cancelled,
-                visited: &visited,
-                buffer: &buffer
-            ) {
-                for entry in result.files { tally.add(entry) }
-                stack.append(contentsOf: result.subdirs)
-            } else if cancelled.isSet || Date() > deadline {
-                return false
-            } else {
-                guard walkDirectoryFallback(
-                    current,
-                    deadline: deadline,
-                    cancelled: cancelled,
-                    visited: &visited,
-                    tally: &tally,
-                    subdirs: &stack
-                ) else {
-                    return false
-                }
-            }
-        }
-        return true
+    struct Listing {
+        var files: [FileSize] = []
+        var subdirs: [(path: String, size: FileSize)] = []
+    }
+
+    static func readDirectory(_ dir: String, buffer: inout [UInt64], stopped: () -> Bool) -> Listing? {
+        if let listing = readDirectoryBulk(dir, buffer: &buffer, stopped: stopped) { return listing }
+        return stopped() ? nil : readDirectoryFallback(dir, stopped: stopped)
     }
 
     private static func readDirectoryBulk(
         _ dir: String,
-        deadline: Date,
-        cancelled: CancelFlag,
-        visited: inout Int,
-        buffer: inout [UInt64]
-    ) -> (files: [FileSize], subdirs: [String])? {
+        buffer: inout [UInt64],
+        stopped: () -> Bool
+    ) -> Listing? {
         let fd = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { return nil }
         defer { close(fd) }
@@ -129,12 +73,11 @@ enum DiskUsage {
         request.forkattr = extFlags
 
         let byteCount = buffer.count * MemoryLayout<UInt64>.stride
-        var files: [FileSize] = []
-        var subdirs: [String] = []
+        var listing = Listing()
         let prefix = dir == "/" ? "/" : dir + "/"
 
         while true {
-            if cancelled.isSet || Date() > deadline { return nil }
+            if stopped() { return nil }
             let count = buffer.withUnsafeMutableBytes { raw in
                 getattrlistbulk(fd, &request, raw.baseAddress, byteCount, bulkOptions)
             }
@@ -149,8 +92,6 @@ enum DiskUsage {
                 func u64(_ offset: Int) -> UInt64 { raw.loadUnaligned(fromByteOffset: offset, as: UInt64.self) }
                 var pos = 0
                 for _ in 0 ..< Int(count) {
-                    visited += 1
-                    if visited % 2048 == 0, cancelled.isSet || Date() > deadline { return false }
                     guard pos + 4 <= byteCount else { return false }
                     let entryLen = Int(u32(pos))
                     guard entryLen >= 24, pos + entryLen <= byteCount else { return false }
@@ -182,23 +123,22 @@ enum DiskUsage {
                     }
                     let rawName = raw[nameStart ..< (nameStart + nameLen)]
                     let trimmed = rawName.last == 0 ? rawName.dropLast() : rawName
-                    let name = String(decoding: trimmed, as: UTF8.self)
-                    if name.isEmpty || name == "." || name == ".." {
+                    if trimmed.isEmpty || trimmed.elementsEqual(".".utf8) || trimmed.elementsEqual("..".utf8) {
                         pos = end
                         continue
                     }
-                    let fullPath = prefix + name
+                    var fullPath: String { prefix + String(decoding: trimmed, as: UTF8.self) }
 
                     if entryError != 0 {
                         if entryError != UInt32(ENOENT) {
-                            addFallbackEntry(fullPath, files: &files, subdirs: &subdirs)
+                            addFallbackEntry(fullPath, to: &listing)
                         }
                         pos = end
                         continue
                     }
 
                     guard common & commonDevID != 0, cursor + 4 <= end else {
-                        addFallbackEntry(fullPath, files: &files, subdirs: &subdirs)
+                        addFallbackEntry(fullPath, to: &listing)
                         pos = end
                         continue
                     }
@@ -206,7 +146,7 @@ enum DiskUsage {
                     cursor += 4
 
                     guard common & commonObjType != 0, cursor + 4 <= end else {
-                        addFallbackEntry(fullPath, files: &files, subdirs: &subdirs)
+                        addFallbackEntry(fullPath, to: &listing)
                         pos = end
                         continue
                     }
@@ -221,7 +161,7 @@ enum DiskUsage {
                     }
 
                     guard common & commonFileID != 0, cursor + 8 <= end else {
-                        addFallbackEntry(fullPath, files: &files, subdirs: &subdirs)
+                        addFallbackEntry(fullPath, to: &listing)
                         pos = end
                         continue
                     }
@@ -242,10 +182,9 @@ enum DiskUsage {
                             cursor += 8
                         }
                         if mountStatus & dirMountPoint != 0 {
-                            addFallbackEntry(fullPath, files: &files, subdirs: &subdirs)
+                            addFallbackEntry(fullPath, to: &listing)
                         } else {
-                            files.append(FileSize(bytes: max(dirBytes, 0), device: dev, inode: fileID, links: 1))
-                            subdirs.append(fullPath)
+                            listing.subdirs.append((fullPath, FileSize(bytes: max(dirBytes, 0), device: dev, inode: fileID, links: 1)))
                         }
                         pos = end
                         continue
@@ -273,15 +212,16 @@ enum DiskUsage {
 
                     if objType == regularFile, flags & compressed == 0, extendedFlags & mayShareBlocks != 0 {
                         var st = stat()
-                        if lstat(fullPath, &st) == 0 {
-                            files.append(file(fullPath, stat: st))
+                        let path = fullPath
+                        if lstat(path, &st) == 0 {
+                            listing.files.append(file(path, stat: st))
                         } else {
-                            files.append(FileSize(bytes: allocBytes, device: dev, inode: fileID, links: links))
+                            listing.files.append(FileSize(bytes: allocBytes, device: dev, inode: fileID, links: links))
                         }
                     } else if fileAttr & fileAllocSize != 0 {
-                        files.append(FileSize(bytes: allocBytes, device: dev, inode: fileID, links: links))
+                        listing.files.append(FileSize(bytes: allocBytes, device: dev, inode: fileID, links: links))
                     } else {
-                        addFallbackEntry(fullPath, files: &files, subdirs: &subdirs)
+                        addFallbackEntry(fullPath, to: &listing)
                     }
                     pos = end
                 }
@@ -289,61 +229,67 @@ enum DiskUsage {
             }
             guard ok else { return nil }
         }
-        return (files, subdirs)
+        return listing
     }
 
-    private static func addFallbackEntry(_ path: String, files: inout [FileSize], subdirs: inout [String]) {
+    private static func addFallbackEntry(_ path: String, to listing: inout Listing) {
+        guard let (size, isDirectory) = entry(path) else { return }
+        if isDirectory { listing.subdirs.append((path, size)) } else { listing.files.append(size) }
+    }
+
+    static func entry(_ path: String) -> (size: FileSize, isDirectory: Bool)? {
         var st = stat()
-        guard lstat(path, &st) == 0 else { return }
+        guard lstat(path, &st) == 0 else { return nil }
         switch st.st_mode & S_IFMT {
-        case S_IFDIR:
-            files.append(FileSize(stat: st))
-            subdirs.append(path)
-        case S_IFREG:
-            files.append(file(path, stat: st))
-        default:
-            files.append(FileSize(stat: st))
+        case S_IFDIR: return (FileSize(stat: st), true)
+        case S_IFREG: return (file(path, stat: st), false)
+        default: return (FileSize(stat: st), false)
         }
     }
 
-    private static func addFallbackEntry(_ path: String, tally: inout Tally, subdirs: inout [String]) {
-        var st = stat()
-        guard lstat(path, &st) == 0 else { return }
-        switch st.st_mode & S_IFMT {
-        case S_IFDIR:
-            tally.add(FileSize(stat: st))
-            subdirs.append(path)
-        case S_IFREG:
-            tally.add(file(path, stat: st))
-        default:
-            tally.add(FileSize(stat: st))
+    static func names(in dir: String) -> [(name: String, isDirectory: Bool)] {
+        let fd = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return [] }
+        guard let handle = fdopendir(fd) else {
+            close(fd)
+            return []
         }
-    }
-
-    private static func walkDirectoryFallback(
-        _ dir: String,
-        deadline: Date,
-        cancelled: CancelFlag,
-        visited: inout Int,
-        tally: inout Tally,
-        subdirs: inout [String]
-    ) -> Bool {
-        guard let handle = opendir(dir) else { return true }
         defer { closedir(handle) }
-        let prefix = dir == "/" ? "/" : dir + "/"
+        var result: [(String, Bool)] = []
         while let entry = readdir(handle) {
-            visited += 1
-            if visited % 2048 == 0, cancelled.isSet || Date() > deadline { return false }
             let length = Int(entry.pointee.d_namlen)
             let name = withUnsafeBytes(of: entry.pointee.d_name) { String(decoding: $0.prefix(length), as: UTF8.self) }
             if name == "." || name == ".." { continue }
-            addFallbackEntry(prefix + name, tally: &tally, subdirs: &subdirs)
+            var type = Int32(entry.pointee.d_type)
+            if type == DT_UNKNOWN {
+                var st = stat()
+                if fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0, st.st_mode & S_IFMT == S_IFDIR { type = DT_DIR }
+            }
+            result.append((name, type == DT_DIR))
         }
-        return true
+        return result
+    }
+
+    private static func readDirectoryFallback(_ dir: String, stopped: () -> Bool) -> Listing? {
+        var listing = Listing()
+        guard let handle = opendir(dir) else { return listing }
+        defer { closedir(handle) }
+        let prefix = dir == "/" ? "/" : dir + "/"
+        var visited = 0
+        while let entry = readdir(handle) {
+            visited += 1
+            if visited % 2048 == 0, stopped() { return nil }
+            let length = Int(entry.pointee.d_namlen)
+            let name = withUnsafeBytes(of: entry.pointee.d_name) { String(decoding: $0.prefix(length), as: UTF8.self) }
+            if name == "." || name == ".." { continue }
+            addFallbackEntry(prefix + name, to: &listing)
+        }
+        return listing
     }
 
     struct FileSize {
         var bytes: Int64
+        var allocated: Int64
         var device: UInt64
         var inode: UInt64
         var links: UInt32
@@ -353,6 +299,7 @@ enum DiskUsage {
 
         init(bytes: Int64, device: UInt64, inode: UInt64, links: UInt32) {
             self.bytes = bytes
+            allocated = bytes
             self.device = device
             self.inode = inode
             self.links = links
@@ -360,6 +307,7 @@ enum DiskUsage {
 
         init(stat: stat) {
             bytes = Int64(stat.st_blocks) * 512
+            allocated = bytes
             device = UInt64(bitPattern: Int64(stat.st_dev))
             inode = UInt64(stat.st_ino)
             links = (stat.st_mode & S_IFMT) == S_IFDIR ? 1 : UInt32(stat.st_nlink)
@@ -371,35 +319,76 @@ enum DiskUsage {
         var id: UInt64
     }
 
+    struct Inode: Hashable {
+        var device: UInt64
+        var id: UInt64
+    }
+
     struct Tally {
-        var total: Int64 = 0
-        var linked: [[UInt64]: (found: UInt32, expected: UInt32)] = [:]
-        var families: [Family: (found: UInt32, clones: UInt32, shared: Int64)] = [:]
+        private struct Link {
+            var file: FileSize
+            var found: UInt32
+        }
+
+        private struct Clones {
+            var found: UInt32 = 0
+            var expected: UInt32
+            var shared: Int64 = 0
+        }
+
+        private var bytes: Int64 = 0
+        private var allocated: Int64 = 0
+        private var links: [Inode: Link] = [:]
+        private var families: [Family: Clones] = [:]
 
         mutating func add(_ file: FileSize) {
-            if file.links > 1 {
-                let key = [file.device, file.inode]
-                var entry = linked[key] ?? (0, file.links)
-                entry.found += 1
-                entry.expected = max(entry.expected, file.links)
-                linked[key] = entry
-                guard entry.found == entry.expected else { return }
+            guard file.links > 1 else { return count(file) }
+            addLink(Link(file: file, found: 1), Inode(device: file.device, id: file.inode))
+        }
+
+        mutating func merge(_ other: Tally) {
+            bytes += other.bytes
+            allocated += other.allocated
+            for (inode, link) in other.links { addLink(link, inode) }
+            for (family, clones) in other.families { addClones(clones, family) }
+        }
+
+        var measurement: Measurement {
+            var whole = self
+            var partial = false
+            for link in links.values {
+                if link.found >= link.file.links {
+                    whole.count(link.file)
+                } else {
+                    whole.allocated += link.file.allocated
+                    partial = true
+                }
             }
-            total += file.bytes
+            for clones in whole.families.values {
+                if clones.found >= clones.expected { whole.bytes += clones.shared } else { partial = true }
+            }
+            return Measurement(bytes: whole.bytes, allocated: whole.allocated, hasExternalSharedData: partial)
+        }
+
+        private mutating func count(_ file: FileSize) {
+            bytes += file.bytes
+            allocated += file.allocated
             guard let family = file.family, file.clones > 1, file.shared > 0 else { return }
-            var entry = families[family] ?? (0, file.clones, 0)
-            entry.found += 1
-            entry.shared = max(entry.shared, file.shared)
-            families[family] = entry
+            addClones(Clones(found: 1, expected: file.clones, shared: file.shared), family)
         }
 
-        var sum: Int64 {
-            total + families.values.reduce(0) { $0 + ($1.found >= $1.clones ? $1.shared : 0) }
+        private mutating func addLink(_ link: Link, _ inode: Inode) {
+            guard var known = links[inode] else { return links[inode] = link }
+            known.found += link.found
+            known.file.links = max(known.file.links, link.file.links)
+            links[inode] = known
         }
 
-        var hasExternalSharedData: Bool {
-            linked.values.contains { $0.found < $0.expected }
-                || families.values.contains { $0.found < $0.clones }
+        private mutating func addClones(_ clones: Clones, _ family: Family) {
+            guard var known = families[family] else { return families[family] = clones }
+            known.found += clones.found
+            known.shared = max(known.shared, clones.shared)
+            families[family] = known
         }
     }
 
@@ -434,6 +423,7 @@ enum DiskUsage {
             size.inode = fileID
             size.links = max(links, 1)
             size.bytes = allocated
+            size.allocated = allocated
             guard fork & privateSize != 0, flags & compressed == 0, privateBytes >= 0, privateBytes <= allocated else {
                 return size
             }

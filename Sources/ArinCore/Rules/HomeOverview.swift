@@ -25,11 +25,9 @@ enum HomeOverview {
         tops.removeAll { $0 == "\(home)/Library" }
         tops += FileInfo.children("\(home)/Library").filter { FileInfo.isDirectory($0) && !isSkipped($0) }
 
-        let walks = await concurrentMap(tops, limit: 4) { top -> [String: Int64] in
-            let result = await Shell.run("du", ["-k", "-d", String(maxDepth), top], timeout: 300)
-            var sizes: [String: Int64] = [:]
-            for (path, kb) in Size.parseDu(result.stdout) { sizes[path] = kb * 1024 }
-            return sizes
+        let excluded = Set(skip)
+        let walks = await concurrentMap(tops, limit: 4) { top in
+            await Size.tree(top, depth: maxDepth, excluding: excluded, timeout: 300).mapValues(\.allocated)
         }
         var sizes: [String: Int64] = [:]
         for walk in walks { sizes.merge(walk) { a, _ in a } }
@@ -39,8 +37,9 @@ enum HomeOverview {
             pick(top, sizes: sizes, depth: 0, avoid: avoid, isSkipped: isSkipped)
         }
 
-        var reportable: [String] = []
-        for path in picked where await GitSafety.repositoryRefusal(in: path, skipPackageCaches: true) == nil { reportable.append(path) }
+        let reportable = await concurrentMap(picked, limit: 4) { path in
+            await GitSafety.repositoryRefusal(in: path, skipPackageCaches: true) == nil ? path : nil
+        }.compactMap { $0 }
 
         let measured = await Size.allocated(reportable)
         return reportable.compactMap { path -> Candidate? in

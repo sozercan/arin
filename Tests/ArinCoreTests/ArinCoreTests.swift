@@ -266,12 +266,6 @@ struct CLIFailure: Error { var message: String }
         #expect(throws: AgentReviewError.self) { try AgentReviewer.parseVerdicts("no json", agent: "Test") }
     }
 
-    @Test func parsesDu() {
-        let rows = Size.parseDu("12\t/a b/c\n  4\t/d\nbad line\n")
-        #expect(rows.count == 2)
-        #expect(rows[0].0 == "/a b/c" && rows[0].1 == 12)
-    }
-
     @Test func parsesDockerSizes() {
         #expect(DockerRule.parseSize("6.1GB") == 6_100_000_000)
         #expect(DockerRule.parseSize("512MB") == 512_000_000)

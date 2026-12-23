@@ -29,17 +29,7 @@ struct ProjectArtifactRule: Rule {
     func discover(_ ctx: ScanContext) async throws -> [Candidate] {
         var found: [(String, Kind)] = []
         for root in ctx.options.projectRoots {
-            var names: [String] = []
-            for name in Self.prunedNames { names += (names.isEmpty ? [] : ["-o"]) + ["-name", name] }
-            let args = [
-                root, "-maxdepth", "8",
-                "(", "-name", ".git", "-o", "-name", "Library", "-o", "-name", "Pods", ")", "-prune",
-                "-o", "-type", "d", "("] + names + [")", "-prune", "-print",
-                "-o", "-type", "d", "-name", "build", "-print",
-                "-o", "-type", "f", "-name", "CACHEDIR.TAG", "-print",
-            ]
-            let result = await Shell.run("find", args, timeout: 180)
-            for line in result.lines {
+            for line in await Self.search(root) {
                 let path = (line as NSString).lastPathComponent == "CACHEDIR.TAG" ? (line as NSString).deletingLastPathComponent : line
                 guard path != root, !found.contains(where: { $0.0 == path }) else { continue }
                 if let kind = await Self.classify(path) { found.append((path, kind)) }
@@ -98,6 +88,17 @@ struct ProjectArtifactRule: Rule {
                 reviewGroup: reviewGroup
             )
         }.compactMap { $0 }
+    }
+
+    static func search(_ root: String) async -> [String] {
+        let pruned = Set(prunedNames)
+        return await PathSearch.run(root, timeout: 180) { name, isDirectory, depth in
+            guard isDirectory else { return name == "CACHEDIR.TAG" ? .report : [] }
+            if [".git", "Library", "Pods"].contains(name) { return [] }
+            if pruned.contains(name) { return .report }
+            let next: PathSearch.Step = depth < 8 ? .descend : []
+            return name == "build" ? next.union(.report) : next
+        }
     }
 
     static func refusal(_ path: String) async -> String? {
