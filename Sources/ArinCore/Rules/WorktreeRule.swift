@@ -47,12 +47,12 @@ struct WorktreeRule: Rule {
     static func repositories(roots: [String]) async -> [String] {
         var repos: [String] = []
         for root in roots {
-            let result = await Shell.run(
-                "find",
-                [root, "-maxdepth", "5", "-name", "node_modules", "-prune", "-o", "-type", "d", "-name", ".git", "-prune", "-print"],
-                timeout: 120
-            )
-            for gitDir in result.lines {
+            let gitDirs = await PathSearch.run(root, timeout: 120) { name, isDirectory, depth in
+                guard isDirectory, name != "node_modules" else { return [] }
+                if name == ".git" { return .report }
+                return depth < 5 ? .descend : []
+            }
+            for gitDir in gitDirs {
                 let repo = (gitDir as NSString).deletingLastPathComponent
                 if !repos.contains(repo) { repos.append(repo) }
             }

@@ -21,13 +21,11 @@ struct TempRule: Rule {
             }
         }
         let sizes = await Size.allocated(entries)
-        var result: [Candidate] = []
-        for entry in entries {
-            guard let bytes = sizes[entry], bytes >= minimum else { continue }
+        let large = entries.filter { (sizes[$0] ?? 0) >= minimum }
+        return await concurrentMap(large, limit: 4) { entry in
             let root = (entry as NSString).deletingLastPathComponent
-            result += await evaluate(entry, bytes: bytes, root: root, depth: 0, ctx: ctx)
-        }
-        return result
+            return await evaluate(entry, bytes: sizes[entry] ?? 0, root: root, depth: 0, ctx: ctx)
+        }.flatMap { $0 }
     }
 
     func evaluate(_ entry: String, bytes: Int64, root: String, depth: Int, ctx: ScanContext) async -> [Candidate] {

@@ -53,7 +53,8 @@ public struct ScanOptions: Sendable {
         for path in paths {
             var info = stat()
             guard stat(path, &info) == 0, seen.insert("\(info.st_dev):\(info.st_ino)").inserted else { continue }
-            result.append(path)
+            let joined = path.split(separator: "/").joined(separator: "/")
+            result.append(path.hasPrefix("/") ? "/" + joined : joined)
         }
         let real = result.map { (URL(fileURLWithPath: $0).resolvingSymlinksInPath().path.lowercased(), $0) }
         return real.filter { path, _ in
@@ -100,14 +101,20 @@ public struct Scanner: Sendable {
     public func scan(progress: (@Sendable (ScanEvent) -> Void)? = nil) async -> ScanReport {
         let started = Date()
         let cacheEnabled = options.home == NSHomeDirectory()
+        async let captured = SystemState.capture()
         if cacheEnabled {
             let roots = Array(Set([options.home, options.tmpDir, options.sharedTmpDir] + options.projectRoots))
-            SizeCache.shared.prepare(roots: roots)
+            await withCheckedContinuation { continuation in
+                DispatchQueue.global(qos: .utility).async {
+                    SizeCache.shared.prepare(roots: roots)
+                    continuation.resume()
+                }
+            }
         }
         defer {
             if cacheEnabled { SizeCache.shared.finishScan() }
         }
-        let state = await SystemState.capture()
+        let state = await captured
         let ctx = ScanContext(options: options, state: state, now: started)
         progress?(.started(rules: rules.count))
 

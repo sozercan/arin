@@ -15,20 +15,16 @@ public enum Size {
 
     static func measure(_ path: String, deadline: Date, useCache: Bool = true) async -> Int64? {
         if useCache, let cached = SizeCache.shared.lookup(path) { return cached }
-        let flag = CancelFlag()
-        let result = await withTaskCancellationHandler {
-            await withCheckedContinuation { continuation in
-                DispatchQueue.global(qos: .utility).async {
-                    continuation.resume(returning: DiskUsage.measureDetailed(path, deadline: deadline, cancelled: flag))
-                }
-            }
-        } onCancel: {
-            flag.set()
-        }
-        if useCache, let result, !result.hasExternalSharedData {
-            SizeCache.shared.store(path, bytes: result.bytes)
+        let ticket = useCache ? SizeCache.shared.ticket(path) : nil
+        let result = await DiskUsage.measureTree(path, deadline: deadline)?[path]
+        if let result, result.isReusable, !result.hasExternalSharedData {
+            SizeCache.shared.store(result.bytes, for: ticket)
         }
         return result?.bytes
+    }
+
+    static func tree(_ path: String, depth: Int, excluding: Set<String> = [], timeout: TimeInterval) async -> [String: DiskUsage.Measurement] {
+        await DiskUsage.measureTree(path, depth: depth, excluding: excluding, deadline: Date().addingTimeInterval(timeout)) ?? [:]
     }
 
     public static func allocated(_ path: String, timeout: TimeInterval = 180, useCache: Bool = true) async -> Int64 {
@@ -44,14 +40,6 @@ public enum Size {
         let paths = names.map { (dir as NSString).appendingPathComponent($0) }
         let sizes = await allocated(paths, timeout: timeout)
         return sizes.map { ($0.key, $0.value) }.sorted { $0.bytes > $1.bytes }
-    }
-
-    static func parseDu(_ output: String) -> [(String, Int64)] {
-        output.split(separator: "\n").compactMap { line in
-            let parts = line.split(separator: "\t", maxSplits: 1)
-            guard parts.count == 2, let kb = Int64(parts[0].trimmingCharacters(in: .whitespaces)) else { return nil }
-            return (String(parts[1]), kb)
-        }
     }
 }
 

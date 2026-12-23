@@ -203,8 +203,8 @@ import Testing
         let dirB = try box.mkdir("b")
         let cache = SizeCache(url: URL(fileURLWithPath: "\(box.root)/size-cache.json"))
         cache.prepare(roots: [box.root])
-        cache.store(dirA, bytes: 1000)
-        cache.store(dirB, bytes: 2000)
+        cache.store(1000, for: cache.ticket(dirA))
+        cache.store(2000, for: cache.ticket(dirB))
         #expect(cache.lookup(dirA) == 1000)
         #expect(cache.lookup(dirB) == 2000)
 
@@ -212,8 +212,8 @@ import Testing
         #expect(cache.lookup(dirA) == nil)
         #expect(cache.lookup(dirB) == 2000)
 
-        let outside = "/private/tmp/arin-outside-\(UUID().uuidString)"
-        cache.store(outside, bytes: 9999)
+        let outside = "/private/tmp"
+        cache.store(9999, for: cache.ticket(outside))
         #expect(cache.lookup(outside) == nil)
 
         cache.finishScan()
